@@ -1,6 +1,6 @@
 # To-Do
 
-Veranstaltungen mit ihren To-Dos (Unterkunft, Geschenk, …), Notizen pro To-Do und Vorlagen für wiederkehrende Listen.
+Veranstaltungen mit Datum, Vorfristen und ihren To-Dos (Unterkunft, Geschenk, …), Unterpunkte, Notizen, Vorlagen und regelmäßige Veranstaltungen (wöchentlich bis jährlich).
 
 Eine Flask-Datei (`todo.py`), Daten in SQLite.
 

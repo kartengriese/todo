@@ -68,7 +68,9 @@ CREATE TABLE IF NOT EXISTS veranstaltung (
     abgeschlossen TEXT,
     datum         TEXT,
     vorfrist1     TEXT,
-    vorfrist2     TEXT
+    vorfrist2     TEXT,
+    wiederholung  TEXT NOT NULL DEFAULT '',
+    vorgaenger_id INTEGER
 );
 CREATE TABLE IF NOT EXISTS punkt (
     id               INTEGER PRIMARY KEY,
@@ -124,8 +126,9 @@ def einrichten(conn):
     neu = not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'vorlage'").fetchone()
     # Spalten, die nach der ersten Version dazugekommen sind
     spalte_ergaenzen(conn, "punkt", "eltern_id", "INTEGER REFERENCES punkt(id) ON DELETE CASCADE")
-    for spalte in ("datum", "vorfrist1", "vorfrist2"):
-        spalte_ergaenzen(conn, "veranstaltung", spalte, "TEXT")
+    for spalte, art in (("datum", "TEXT"), ("vorfrist1", "TEXT"), ("vorfrist2", "TEXT"),
+                        ("wiederholung", "TEXT NOT NULL DEFAULT ''"), ("vorgaenger_id", "INTEGER")):
+        spalte_ergaenzen(conn, "veranstaltung", spalte, art)
     conn.executescript(SCHEMA)
     if neu:  # nur beim allerersten Start: Beispiel-Vorlagen
         conn.executemany("INSERT INTO vorlage (name, punkte) VALUES (?, ?)", [
@@ -262,9 +265,84 @@ def als_naechstes(veranstaltungen, anzahl=3):
     return sorted(liste, key=lambda e: e["termin"])[:anzahl]
 
 
+# Schlüssel -> (Anzeige, Monate, Tage)
+WIEDERHOLUNGEN = {
+    "woche": ("wöchentlich", 0, 7),
+    "2wochen": ("alle 2 Wochen", 0, 14),
+    "monat": ("monatlich", 1, 0),
+    "quartal": ("vierteljährlich", 3, 0),
+    "halbjahr": ("halbjährlich", 6, 0),
+    "jahr": ("jährlich", 12, 0),
+}
+
+
+def plus_monate(d, monate):
+    """31.01. + 1 Monat -> 28./29.02., 29.02. + 1 Jahr -> 28.02."""
+    m = d.month - 1 + monate
+    jahr, monat = d.year + m // 12, m % 12 + 1
+    tag_ = d.day
+    while True:
+        try:
+            return d.replace(year=jahr, month=monat, day=tag_)
+        except ValueError:  # den Tag gibt es in dem Monat nicht (31., 30., 29.)
+            tag_ -= 1
+
+
+def naechster_termin(datum_iso, schluessel, ab):
+    """Nächster Termin der Reihe nach datum_iso, frühestens am Tag `ab`."""
+    _, monate, tage = WIEDERHOLUNGEN[schluessel]
+    start, n = date.fromisoformat(datum_iso), 1
+    while True:
+        d = plus_monate(start, monate * n) + timedelta(days=tage * n)
+        if d >= ab:
+            return d
+        n += 1
+
+
+def folgetermin_anlegen(v):
+    """Legt den nächsten Termin einer regelmäßigen Veranstaltung an (gleiche To-Dos, alles offen).
+    Gibt die neue ID zurück, oder None, wenn es keinen gibt bzw. schon einen gibt."""
+    if v["wiederholung"] not in WIEDERHOLUNGEN or not v["datum"]:
+        return None
+    if db().execute("SELECT 1 FROM veranstaltung WHERE vorgaenger_id = ?", (v["id"],)).fetchone():
+        return None
+    alt = date.fromisoformat(v["datum"])
+    neu = naechster_termin(v["datum"], v["wiederholung"], max(heute(), alt + timedelta(days=1)))
+    fristen = []  # gleicher Abstand wie bisher; liegt eine Vorfrist schon in der Vergangenheit, entfällt sie
+    for i, standard in enumerate(VORFRISTEN, 1):
+        abstand_ = (alt - date.fromisoformat(v[f"vorfrist{i}"])).days if v[f"vorfrist{i}"] else standard
+        frist = neu - timedelta(days=abstand_)
+        fristen.append(frist.isoformat() if frist >= heute() else None)
+    cur = db().execute(
+        "INSERT INTO veranstaltung (titel, notiz, angelegt, datum, vorfrist1, vorfrist2, wiederholung, vorgaenger_id)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (v["titel"], v["notiz"], heute().isoformat(), neu.isoformat(), *fristen, v["wiederholung"], v["id"]))
+    alle = db().execute("SELECT id, titel, eltern_id FROM punkt WHERE veranstaltung_id = ? ORDER BY id", (v["id"],)).fetchall()
+    punkte_anlegen(cur.lastrowid, [(p["titel"], [u["titel"] for u in alle if u["eltern_id"] == p["id"]])
+                                   for p in alle if not p["eltern_id"]])
+    return cur.lastrowid
+
+
+def reihen_fortsetzen():
+    """Regelmäßige Veranstaltungen, deren Termin vorbei und bei denen alles erledigt ist:
+    abschließen und den nächsten Termin anlegen (läuft täglich mit den Erinnerungen)."""
+    neu = 0
+    for v in db().execute(LISTE_SQL.format("", "v.datum, v.id")).fetchall():
+        if v["wiederholung"] and v["datum"] and v["datum"] < heute().isoformat() and v["gesamt"] == v["fertig"]:
+            db().execute("UPDATE veranstaltung SET abgeschlossen = ? WHERE id = ?", (heute().isoformat(), v["id"]))
+            neu += folgetermin_anlegen(v) is not None
+    db().commit()
+    return neu
+
+
+@app.template_filter("wiederholung")
+def wiederholung_text(schluessel):
+    return WIEDERHOLUNGEN.get(schluessel or "", ("",))[0]
+
+
 @app.context_processor
 def immer_dabei():
-    return {"version": VERSION}
+    return {"version": VERSION, "wiederholungen": WIEDERHOLUNGEN}
 
 
 # ---------------------------------------------------------------- Login
@@ -327,9 +405,10 @@ def neu():
     tag_ = iso_datum(request.form.get("datum"))
     if not titel or not tag_:
         return redirect(url_for("index"))
+    wdh = request.form.get("wiederholung", "") if request.form.get("wiederholung") in WIEDERHOLUNGEN else ""
     cur = db().execute(
-        "INSERT INTO veranstaltung (titel, angelegt, datum, vorfrist1, vorfrist2) VALUES (?, ?, ?, ?, ?)",
-        (titel, heute().isoformat(), tag_, *vorfristen(tag_, {})))
+        "INSERT INTO veranstaltung (titel, angelegt, datum, vorfrist1, vorfrist2, wiederholung) VALUES (?, ?, ?, ?, ?, ?)",
+        (titel, heute().isoformat(), tag_, *vorfristen(tag_, {}), wdh))
     punkte_anlegen(cur.lastrowid, vorlage_punkte(request.form.get("vorlage", type=int)))
     db().commit()
     return redirect(url_for("veranstaltung", vid=cur.lastrowid))
@@ -340,7 +419,9 @@ def veranstaltung(vid):
     v = veranstaltung_oder_404(vid)
     punkte = db().execute(unterpunkte_sql("p.veranstaltung_id = ? AND p.eltern_id IS NULL"), (vid,)).fetchall()
     vorlagen = db().execute("SELECT * FROM vorlage ORDER BY name").fetchall()
-    return render_template("veranstaltung.html", v=v, punkte=punkte, vorlagen=vorlagen,
+    naechster = naechster_termin(v["datum"], v["wiederholung"], date.fromisoformat(v["datum"]) + timedelta(days=1)) \
+        if v["wiederholung"] in WIEDERHOLUNGEN and v["datum"] else None
+    return render_template("veranstaltung.html", v=v, punkte=punkte, vorlagen=vorlagen, naechster=naechster,
                            fertig=sum(1 for p in punkte if p["erledigt"]))
 
 
@@ -365,8 +446,10 @@ def veranstaltung_bearbeiten(vid):
         titel = request.form.get("titel", "").strip() or v["titel"]
         tag_ = iso_datum(request.form.get("datum")) or v["datum"]
         vf = vorfristen(tag_, request.form) if tag_ else [None, None]
-        db().execute("UPDATE veranstaltung SET titel = ?, notiz = ?, datum = ?, vorfrist1 = ?, vorfrist2 = ? WHERE id = ?",
-                     (titel, request.form.get("notiz", "").strip(), tag_, *vf, vid))
+        wdh = request.form.get("wiederholung", "") if request.form.get("wiederholung") in WIEDERHOLUNGEN else ""
+        db().execute("UPDATE veranstaltung SET titel = ?, notiz = ?, datum = ?, vorfrist1 = ?, vorfrist2 = ?,"
+                     " wiederholung = ? WHERE id = ?",
+                     (titel, request.form.get("notiz", "").strip(), tag_, *vf, wdh, vid))
         db().commit()
         return redirect(url_for("veranstaltung", vid=vid))
     return render_template("veranstaltung_bearbeiten.html", v=v, vorfristen=VORFRISTEN)
@@ -377,7 +460,10 @@ def abschliessen(vid):
     v = veranstaltung_oder_404(vid)
     wert = None if v["abgeschlossen"] else heute().isoformat()
     db().execute("UPDATE veranstaltung SET abgeschlossen = ? WHERE id = ?", (wert, vid))
+    folge = folgetermin_anlegen(v) if wert else None
     db().commit()
+    if folge:
+        return redirect(url_for("veranstaltung", vid=folge))
     return redirect(url_for("index") if wert else url_for("veranstaltung", vid=vid))
 
 
@@ -585,7 +671,7 @@ document.addEventListener("submit", async e => {
   <ul class="liste">
   {% for v in offen %}
     <li><a class="text" href="{{ url_for('veranstaltung', vid=v.id) }}">{{ v.titel }}
-      <span class="klein {{ 'dringend' if v.datum and v.datum < heute }}">{{ v.datum|tag if v.datum else 'noch kein Datum' }}</span>
+      <span class="klein {{ 'dringend' if v.datum and v.datum < heute }}">{{ v.datum|tag if v.datum else 'noch kein Datum' }}{% if v.wiederholung %} · {{ v.wiederholung|wiederholung }}{% endif %}</span>
       {% if v.gesamt %}<div class="balken"><i style="width:{{ (100 * v.fertig / v.gesamt)|round|int }}%"></i></div>{% endif %}</a>
       {% if v.gesamt %}<span class="meta">{{ v.fertig }}/{{ v.gesamt }}</span>{% endif %}</li>
   {% endfor %}
@@ -605,6 +691,10 @@ document.addEventListener("submit", async e => {
     </select>
     {% endif %}
   </div>
+  <select name="wiederholung" style="margin-top:.5rem" aria-label="Wiederholung">
+    <option value="">einmalig</option>
+    {% for k, w in wiederholungen.items() %}<option value="{{ k }}">{{ w[0] }}</option>{% endfor %}
+  </select>
   <p class="klein">Vorfristen werden automatisch 4 und 2 Wochen vorher gesetzt.</p>
   <button>Anlegen</button>
 </form>
@@ -629,7 +719,8 @@ document.addEventListener("submit", async e => {
   <div class="kopf"><h2>{{ v.titel }}</h2><a href="{{ url_for('veranstaltung_bearbeiten', vid=v.id) }}">Bearbeiten</a></div>
   {% if v.datum %}
   <p><strong>{{ v.datum|tag }}</strong> <span class="meta">{{ v.datum|abstand }}</span></p>
-  <p class="meta">Vorfristen: {{ v.vorfrist1|datum }} und {{ v.vorfrist2|datum }}</p>
+  <p class="meta">Vorfristen: {{ (v.vorfrist1|datum) or '–' }} und {{ (v.vorfrist2|datum) or '–' }}</p>
+  {% if naechster and not v.abgeschlossen %}{% set w = v.wiederholung|wiederholung %}<p class="klein" style="margin:.3rem 0">{{ w[:1]|upper }}{{ w[1:] }} – beim Abschließen wird der nächste Termin ({{ naechster.isoformat()|tag }}) mit denselben To-Dos angelegt. Ist alles erledigt, passiert das nach dem Termin automatisch.</p>{% endif %}
   {% else %}<p class="dringend">Noch kein Datum – bitte unter „Bearbeiten“ eintragen.</p>{% endif %}
   {% if v.abgeschlossen %}<p class="meta">Abgeschlossen am {{ v.abgeschlossen|datum }}</p>{% endif %}
   {% if v.notiz %}<p class="notiz">{{ v.notiz }}</p>{% endif %}
@@ -684,6 +775,11 @@ document.addEventListener("submit", async e => {
     <div><label for="vorfrist2">2. Vorfrist</label><input id="vorfrist2" type="date" name="vorfrist2" value="{{ v.vorfrist2 or '' }}"></div>
   </div>
   <p class="klein">Beim Ändern des Datums werden die Vorfristen wieder auf 4 und 2 Wochen vorher gesetzt.</p>
+  <label for="wiederholung">Wiederholung</label>
+  <select id="wiederholung" name="wiederholung">
+    <option value="">einmalig</option>
+    {% for k, w in wiederholungen.items() %}<option value="{{ k }}" {{ 'selected' if v.wiederholung == k }}>{{ w[0] }}</option>{% endfor %}
+  </select>
   <label for="notiz">Notiz</label>
   <textarea id="notiz" name="notiz" placeholder="Ort, Uhrzeit, wer kommt mit …">{{ v.notiz }}</textarea>
   <button>Speichern</button>
@@ -839,6 +935,7 @@ if __name__ == "__main__":
     befehl = sys.argv[1] if len(sys.argv) > 1 else ""
     if befehl == "erinnern":
         with app.app_context():
+            print(f"{reihen_fortsetzen()} Folgetermin(e) angelegt.")
             erinnern()
     elif befehl == "testpush":
         sys.exit(0 if push("To-Do", "Testnachricht – Erinnerungen kommen hier an.", BASE_URL or None) else 1)
