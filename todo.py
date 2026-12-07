@@ -55,7 +55,8 @@ CREATE TABLE IF NOT EXISTS punkt (
     veranstaltung_id INTEGER NOT NULL REFERENCES veranstaltung(id) ON DELETE CASCADE,
     titel            TEXT NOT NULL,
     notiz            TEXT NOT NULL DEFAULT '',
-    erledigt         TEXT
+    erledigt         TEXT,
+    eltern_id        INTEGER REFERENCES punkt(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS ix_punkt ON punkt(veranstaltung_id);
 CREATE TABLE IF NOT EXISTS vorlage (
@@ -85,10 +86,19 @@ def close_db(_):
 
 def einrichten(conn):
     neu = not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'vorlage'").fetchone()
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'punkt'").fetchone():
+        if "eltern_id" not in {r[1] for r in conn.execute("PRAGMA table_info(punkt)")}:
+            try:
+                conn.execute("ALTER TABLE punkt ADD COLUMN eltern_id INTEGER REFERENCES punkt(id) ON DELETE CASCADE")
+                conn.commit()
+            except sqlite3.OperationalError:  # hat ein zweiter Worker gleichzeitig schon erledigt
+                pass
     conn.executescript(SCHEMA)
-    if neu:  # nur beim allerersten Start: eine Beispiel-Vorlage
-        conn.execute("INSERT INTO vorlage (name, punkte) VALUES (?, ?)",
-                     ("Feier / Einladung", "Zu- oder Absage\nUnterkunft\nGeschenk\nAnfahrt"))
+    if neu:  # nur beim allerersten Start: Beispiel-Vorlagen
+        conn.executemany("INSERT INTO vorlage (name, punkte) VALUES (?, ?)", [
+            ("Feier / Einladung", "Zu- oder Absage\nUnterkunft\nGeschenk\nAnfahrt"),
+            ("Dienstreise", "Zugdaten buchen\nHotel buchen\nUnterlagen vorbereiten\nKoffer packen\nReisekosten abrechnen"),
+        ])
         conn.commit()
 
 
@@ -110,15 +120,49 @@ def zeilen(text):
     return [z.strip(" \t-•*") for z in (text or "").splitlines() if z.strip(" \t-•*")]
 
 
-def punkte_anlegen(vid, titel):
-    db().executemany("INSERT INTO punkt (veranstaltung_id, titel) VALUES (?, ?)", [(vid, t) for t in titel])
+def gliedern(text):
+    """Vorlagentext -> [(To-Do, [Unterpunkte])]. Unterpunkte stehen mit - davor (oder eingerückt) unter ihrem To-Do."""
+    liste = []
+    for roh in (text or "").splitlines():
+        titel = roh.strip(" \t-•*")
+        if not titel:
+            continue
+        if liste and (roh[:1] in " \t" or roh.lstrip()[:1] in "-•*"):
+            liste[-1][1].append(titel)
+        else:
+            liste.append((titel, []))
+    return liste
+
+
+def vorlagentext(gliederung):
+    return "\n".join(t + "".join(f"\n- {u}" for u in unter) for t, unter in gliederung)
+
+
+def punkte_anlegen(vid, gliederung, eltern_id=None):
+    """Legt To-Dos samt Unterpunkten an; was es (gleich geschrieben) schon gibt, wird nicht doppelt angelegt."""
+    sql = "SELECT id, titel FROM punkt WHERE veranstaltung_id = ? AND eltern_id IS ?"
+    da = {r["titel"].casefold(): r["id"] for r in db().execute(sql, (vid, eltern_id))}
+    for titel, unter in gliederung:
+        pid = da.get(titel.casefold())
+        if pid is None:
+            pid = db().execute("INSERT INTO punkt (veranstaltung_id, titel, eltern_id) VALUES (?, ?, ?)",
+                               (vid, titel, eltern_id)).lastrowid
+            da[titel.casefold()] = pid
+        if unter:
+            punkte_anlegen(vid, [(u, []) for u in unter], pid)
 
 
 def vorlage_punkte(vorlage_id):
     if not vorlage_id:
         return []
     v = db().execute("SELECT punkte FROM vorlage WHERE id = ?", (vorlage_id,)).fetchone()
-    return zeilen(v["punkte"]) if v else []
+    return gliedern(v["punkte"]) if v else []
+
+
+def unterpunkte_sql(wo):
+    return f"""SELECT p.*, (SELECT COUNT(*) FROM punkt u WHERE u.eltern_id = p.id) AS unter,
+        (SELECT COUNT(u.erledigt) FROM punkt u WHERE u.eltern_id = p.id) AS unter_fertig
+        FROM punkt p WHERE {wo} ORDER BY p.erledigt IS NOT NULL, p.erledigt, p.id"""
 
 
 @app.template_filter("datum")
@@ -170,7 +214,7 @@ def login():
 
 LISTE_SQL = """
 SELECT v.*, COUNT(p.id) AS gesamt, COUNT(p.erledigt) AS fertig
-FROM veranstaltung v LEFT JOIN punkt p ON p.veranstaltung_id = v.id
+FROM veranstaltung v LEFT JOIN punkt p ON p.veranstaltung_id = v.id AND p.eltern_id IS NULL
 WHERE v.abgeschlossen IS {} NULL GROUP BY v.id ORDER BY {}
 """
 
@@ -197,8 +241,7 @@ def neu():
 @app.route("/v/<int:vid>")
 def veranstaltung(vid):
     v = veranstaltung_oder_404(vid)
-    punkte = db().execute(
-        "SELECT * FROM punkt WHERE veranstaltung_id = ? ORDER BY erledigt IS NOT NULL, erledigt, id", (vid,)).fetchall()
+    punkte = db().execute(unterpunkte_sql("p.veranstaltung_id = ? AND p.eltern_id IS NULL"), (vid,)).fetchall()
     vorlagen = db().execute("SELECT * FROM vorlage ORDER BY name").fetchall()
     return render_template("veranstaltung.html", v=v, punkte=punkte, vorlagen=vorlagen,
                            fertig=sum(1 for p in punkte if p["erledigt"]))
@@ -208,9 +251,8 @@ def veranstaltung(vid):
 def punkte_dazu(vid):
     veranstaltung_oder_404(vid)
     # mehrere Zeilen eingefügt = mehrere To-Dos; aus einer Vorlage nur, was noch nicht auf der Liste steht
-    da = {r[0].casefold() for r in db().execute("SELECT titel FROM punkt WHERE veranstaltung_id = ?", (vid,))}
-    aus_vorlage = [t for t in vorlage_punkte(request.form.get("vorlage", type=int)) if t.casefold() not in da]
-    punkte_anlegen(vid, zeilen(request.form.get("titel")) + aus_vorlage)
+    punkte_anlegen(vid, [(t, []) for t in zeilen(request.form.get("titel"))])
+    punkte_anlegen(vid, vorlage_punkte(request.form.get("vorlage", type=int)))
     db().commit()
     return redirect(url_for("veranstaltung", vid=vid) + "#neu")
 
@@ -243,8 +285,9 @@ def abschliessen(vid):
 @app.route("/v/<int:vid>/als-vorlage", methods=["POST"])
 def als_vorlage(vid):
     v = veranstaltung_oder_404(vid)
-    titel = [r["titel"] for r in db().execute("SELECT titel FROM punkt WHERE veranstaltung_id = ? ORDER BY id", (vid,))]
-    cur = db().execute("INSERT INTO vorlage (name, punkte) VALUES (?, ?)", (v["titel"], "\n".join(titel)))
+    alle = db().execute("SELECT id, titel, eltern_id FROM punkt WHERE veranstaltung_id = ? ORDER BY id", (vid,)).fetchall()
+    gliederung = [(p["titel"], [u["titel"] for u in alle if u["eltern_id"] == p["id"]]) for p in alle if not p["eltern_id"]]
+    cur = db().execute("INSERT INTO vorlage (name, punkte) VALUES (?, ?)", (v["titel"], vorlagentext(gliederung)))
     db().commit()
     return redirect(url_for("vorlage", vid=cur.lastrowid))
 
@@ -259,7 +302,14 @@ def haken(pid):
     db().commit()
     if request.headers.get("X-Leise"):
         return "", 204
-    return redirect(url_for("veranstaltung", vid=p["veranstaltung_id"]))
+    return redirect(zurueck(p))
+
+
+def zurueck(p):
+    """Unterpunkte gehören zur Seite ihres To-Dos, alle anderen zur Veranstaltung."""
+    if p["eltern_id"]:
+        return url_for("punkt", pid=p["eltern_id"])
+    return url_for("veranstaltung", vid=p["veranstaltung_id"])
 
 
 @app.route("/p/<int:pid>", methods=["GET", "POST"])
@@ -273,8 +323,21 @@ def punkt(pid):
             db().execute("UPDATE punkt SET titel = ?, notiz = ? WHERE id = ?",
                          (titel, request.form.get("notiz", "").strip(), pid))
         db().commit()
-        return redirect(url_for("veranstaltung", vid=p["veranstaltung_id"]))
-    return render_template("punkt.html", p=p, v=veranstaltung_oder_404(p["veranstaltung_id"]))
+        return redirect(zurueck(p))
+    eltern = punkt_oder_404(p["eltern_id"]) if p["eltern_id"] else None
+    unter = [] if eltern else db().execute(unterpunkte_sql("p.eltern_id = ?"), (pid,)).fetchall()
+    return render_template("punkt.html", p=p, v=veranstaltung_oder_404(p["veranstaltung_id"]),
+                           eltern=eltern, unter=unter)
+
+
+@app.route("/p/<int:pid>/unterpunkte", methods=["POST"])
+def unterpunkte_dazu(pid):
+    p = punkt_oder_404(pid)
+    if p["eltern_id"]:
+        abort(400)  # nur eine Ebene
+    punkte_anlegen(p["veranstaltung_id"], [(t, []) for t in zeilen(request.form.get("titel"))], pid)
+    db().commit()
+    return redirect(url_for("punkt", pid=pid) + "#neu")
 
 
 # ---------------------------------------------------------------- Vorlagen
@@ -288,7 +351,7 @@ def vorlagen():
             db().commit()
             return redirect(url_for("vorlage", vid=cur.lastrowid))
     liste = db().execute("SELECT * FROM vorlage ORDER BY name").fetchall()
-    return render_template("vorlagen.html", vorlagen=liste, zeilen=zeilen)
+    return render_template("vorlagen.html", vorlagen=liste, gliedern=gliedern)
 
 
 @app.route("/vorlagen/<int:vid>", methods=["GET", "POST"])
@@ -300,7 +363,7 @@ def vorlage(vid):
         else:
             name = request.form.get("name", "").strip() or v["name"]
             db().execute("UPDATE vorlage SET name = ?, punkte = ? WHERE id = ?",
-                         (name, "\n".join(zeilen(request.form.get("punkte"))), vid))
+                         (name, vorlagentext(gliedern(request.form.get("punkte"))), vid))
         db().commit()
         return redirect(url_for("vorlagen"))
     return render_template("vorlage.html", v=v)
@@ -452,6 +515,7 @@ document.addEventListener("submit", async e => {
     <li class="{{ 'erledigt' if p.erledigt }}" id="p{{ p.id }}">
       <form class="haken" method="post" action="{{ url_for('haken', pid=p.id) }}"><button aria-label="abhaken"></button></form>
       <a class="text" href="{{ url_for('punkt', pid=p.id) }}"><span class="t">{{ p.titel }}</span>{% if p.notiz %}<span class="klein">{{ p.notiz }}</span>{% endif %}</a>
+      {% if p.unter %}<span class="meta">{{ p.unter_fertig }}/{{ p.unter }} ›</span>{% endif %}
     </li>
   {% endfor %}
   </ul>
@@ -497,18 +561,41 @@ document.addEventListener("submit", async e => {
 {% endblock %}""",
 
 "punkt.html": """{% extends "base.html" %}
-{% block inhalt %}
-<h1><a href="{{ url_for('veranstaltung', vid=v.id) }}" style="color:inherit">‹ {{ v.titel }}</a></h1>
+{% macro bearbeiten() %}
 <form class="karte" method="post">
-  <label for="titel" style="margin-top:0">To-Do</label>
+  <label for="titel" style="margin-top:0">{{ 'Unterpunkt' if eltern else 'To-Do' }}</label>
   <input id="titel" name="titel" value="{{ p.titel }}" required>
   <label for="notiz">Notiz</label>
-  <textarea id="notiz" name="notiz" placeholder="Links, Preise, Bestellnummer …" autofocus>{{ p.notiz }}</textarea>
+  <textarea id="notiz" name="notiz" placeholder="Links, Preise, Bestellnummer …">{{ p.notiz }}</textarea>
   {% if p.erledigt %}<p class="meta">Erledigt am {{ p.erledigt|datum }}</p>{% endif %}
   <button>Speichern</button>
 </form>
-<form method="post" data-frage="To-Do „{{ p.titel }}“ löschen?">
-  <button class="warn" name="loeschen" value="1">To-Do löschen</button>
+{% endmacro %}
+{% macro unterpunkte() %}
+<div class="karte">
+  {% if unter %}
+  <div class="kopf"><h2>{{ p.titel }}</h2><span class="meta">{{ unter|selectattr('erledigt')|list|length }}/{{ unter|length }}</span></div>
+  <ul class="liste" style="margin-top:.4rem">
+  {% for u in unter %}
+    <li class="{{ 'erledigt' if u.erledigt }}" id="p{{ u.id }}">
+      <form class="haken" method="post" action="{{ url_for('haken', pid=u.id) }}"><button aria-label="abhaken"></button></form>
+      <a class="text" href="{{ url_for('punkt', pid=u.id) }}"><span class="t">{{ u.titel }}</span>{% if u.notiz %}<span class="klein">{{ u.notiz }}</span>{% endif %}</a>
+    </li>
+  {% endfor %}
+  </ul>
+  {% else %}<label style="margin-top:0">Unterpunkte, z. B. was in den Koffer kommt</label>{% endif %}
+  <form method="post" action="{{ url_for('unterpunkte_dazu', pid=p.id) }}" id="neu" style="margin-top:.6rem">
+    <div class="zeile"><input name="titel" placeholder="Neuer Unterpunkt" autocomplete="off"><button>+</button></div>
+  </form>
+</div>
+{% endmacro %}
+{% block inhalt %}
+<h1><a href="{{ url_for('punkt', pid=eltern.id) if eltern else url_for('veranstaltung', vid=v.id) }}" style="color:inherit">‹ {{ eltern.titel if eltern else v.titel }}</a></h1>
+{% if eltern %}{{ bearbeiten() }}
+{% elif unter %}{{ unterpunkte() }}{{ bearbeiten() }}
+{% else %}{{ bearbeiten() }}{{ unterpunkte() }}{% endif %}
+<form method="post" data-frage="{{ 'Unterpunkt' if eltern else 'To-Do' }} „{{ p.titel }}“{{ ' mit allen Unterpunkten' if unter }} löschen?">
+  <button class="warn" name="loeschen" value="1">{{ 'Unterpunkt' if eltern else 'To-Do' }} löschen</button>
 </form>
 {% endblock %}""",
 
@@ -519,7 +606,7 @@ document.addEventListener("submit", async e => {
   <ul class="liste">
   {% for t in vorlagen %}
     <li><a class="text" href="{{ url_for('vorlage', vid=t.id) }}">{{ t.name }}
-      <span class="klein">{{ zeilen(t.punkte)|join(', ') or 'noch leer' }}</span></a></li>
+      <span class="klein">{% for titel, unter in gliedern(t.punkte) %}{{ titel }}{% if unter %} ({{ unter|length }}){% endif %}{{ ', ' if not loop.last }}{% else %}noch leer{% endfor %}</span></a></li>
   {% endfor %}
   </ul>
   {% else %}<p class="leer">Noch keine Vorlagen.</p>{% endif %}
@@ -535,8 +622,8 @@ document.addEventListener("submit", async e => {
 <form class="karte" method="post">
   <label for="name" style="margin-top:0">Vorlage</label>
   <input id="name" name="name" value="{{ v.name }}" required>
-  <label for="punkte">To-Dos (eins pro Zeile)</label>
-  <textarea id="punkte" name="punkte" rows="10" {{ 'autofocus' if not v.punkte }}>{{ v.punkte }}</textarea>
+  <label for="punkte">Ein To-Do pro Zeile, Unterpunkte mit „-“ davor</label>
+  <textarea id="punkte" name="punkte" rows="14" placeholder="Koffer packen&#10;- Hemden&#10;- Ladekabel" {{ 'autofocus' if not v.punkte }}>{{ v.punkte }}</textarea>
   <button>Speichern</button>
   <a class="knopf zweit" href="{{ url_for('vorlagen') }}">Abbrechen</a>
 </form>
