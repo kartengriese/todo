@@ -9,10 +9,36 @@
 #     git clone git@github.com:kartengriese/todo.git /root/todo
 #   bash /root/todo/deploy/install.sh todo.kartengriese.de
 # Erneut ausführen:   bash /opt/todo/deploy/install.sh   (Domain wird aus /etc/todo.env gelesen)
+# Passwort ändern:    bash /opt/todo/deploy/install.sh --passwort
 #
 # Danach holt sich der Server neue Versionen von GitHub automatisch (alle 5 Minuten).
 # Daten, Passwort und Zertifikat bleiben bei jedem Lauf erhalten.
 set -euo pipefail
+
+ENVFILE="/etc/todo.env"
+
+passwort_abfragen() {
+    # fragt das Passwort zweimal ab; leer lassen = zufälliges Passwort
+    local a b
+    while true; do
+        read -rsp "Passwort für die App (leer = zufällig): " a </dev/tty; echo >&2
+        if [ -z "$a" ]; then python3 -c 'import secrets; print(secrets.token_urlsafe(9))'; return; fi
+        read -rsp "Passwort wiederholen: " b </dev/tty; echo >&2
+        [ "$a" = "$b" ] && { printf '%s\n' "$a"; return; }
+        echo "Passwörter stimmen nicht überein, nochmal." >&2
+    done
+}
+
+if [ "${1:-}" = "--passwort" ]; then
+    [ "$(id -u)" -eq 0 ] || { echo "Bitte als root bzw. mit sudo ausführen."; exit 1; }
+    [ -f "$ENVFILE" ] || { echo "$ENVFILE fehlt – erst installieren."; exit 1; }
+    PW="$(passwort_abfragen)"
+    REST="$(grep -v '^TODO_PASSWORT=' "$ENVFILE")"
+    printf 'TODO_PASSWORT=%s\n%s\n' "$PW" "$REST" > "$ENVFILE"
+    systemctl restart todo
+    echo "Passwort geändert (gilt für neue Anmeldungen, angemeldete Geräte bleiben angemeldet)."
+    exit 0
+fi
 
 REPO="git@github.com:kartengriese/todo.git"
 KEY="/root/.ssh/todo_deploy"
@@ -21,7 +47,6 @@ SSHCMD="ssh -i $KEY -o StrictHostKeyChecking=accept-new"
 export GIT_SSH_COMMAND="$SSHCMD"
 APPDIR="/opt/todo"
 DATADIR="/var/lib/todo"
-ENVFILE="/etc/todo.env"
 BACKUPDIR="/var/backups/todo"
 
 [ "$(id -u)" -eq 0 ] || { echo "Bitte als root bzw. mit sudo ausführen."; exit 1; }
@@ -64,8 +89,9 @@ echo "== Einstellungen"
 if [ ! -f "$ENVFILE" ]; then
     PORT=5070
     while ss -ltn | awk '{print $4}' | grep -qE ":$PORT\$"; do PORT=$((PORT + 1)); done
+    PW="$(passwort_abfragen)"
     cat > "$ENVFILE" <<ENV
-TODO_PASSWORT=$(python3 -c 'import secrets; print(secrets.token_urlsafe(9))')
+TODO_PASSWORT=$PW
 SECRET_KEY=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
 TODO_DB=$DATADIR/todo.db
 BASE_URL=https://$DOMAIN

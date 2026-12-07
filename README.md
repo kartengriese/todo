@@ -14,7 +14,7 @@ bash /root/todo/deploy/install.sh todo.kartengriese.de
 
 Danach aktualisiert sich der Server alle 5 Minuten selbst von `main`.
 
-- Einstellungen und Passwort: `/etc/todo.env`
+- Einstellungen und Passwort: `/etc/todo.env` (Passwort wird bei der Installation abgefragt, ändern mit `bash /opt/todo/deploy/install.sh --passwort`)
 - Daten: `/var/lib/todo/todo.db`, tägliches Backup nach `/var/backups/todo/`
 - Log: `journalctl -u todo`, Updates: `journalctl -u todo-update`
 
