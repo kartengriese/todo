@@ -1,0 +1,175 @@
+#!/usr/bin/env bash
+# To-Do-App auf dem Server einrichten (oder erneut ausführen, um die Einrichtung zu reparieren).
+#
+# Das Repo ist privat. Der Server braucht einen eigenen Deploy-Key (nur lesen):
+#   ssh-keygen -t ed25519 -N "" -f /root/.ssh/todo_deploy -C todo-server
+#   Inhalt von /root/.ssh/todo_deploy.pub bei GitHub (kartengriese/todo) unter Settings > Deploy keys eintragen
+# Dann:
+#   GIT_SSH_COMMAND="ssh -i /root/.ssh/todo_deploy -o StrictHostKeyChecking=accept-new" \
+#     git clone git@github.com:kartengriese/todo.git /root/todo
+#   bash /root/todo/deploy/install.sh todo.kartengriese.de
+# Erneut ausführen:   bash /opt/todo/deploy/install.sh   (Domain wird aus /etc/todo.env gelesen)
+#
+# Danach holt sich der Server neue Versionen von GitHub automatisch (alle 5 Minuten).
+# Daten, Passwort und Zertifikat bleiben bei jedem Lauf erhalten.
+set -euo pipefail
+
+REPO="git@github.com:kartengriese/todo.git"
+KEY="/root/.ssh/todo_deploy"
+SSHCMD="ssh -i $KEY -o StrictHostKeyChecking=accept-new"
+[ -f "$KEY" ] || { echo "Deploy-Key $KEY fehlt (siehe Kopf dieses Skripts)."; exit 1; }
+export GIT_SSH_COMMAND="$SSHCMD"
+APPDIR="/opt/todo"
+DATADIR="/var/lib/todo"
+ENVFILE="/etc/todo.env"
+BACKUPDIR="/var/backups/todo"
+
+[ "$(id -u)" -eq 0 ] || { echo "Bitte als root bzw. mit sudo ausführen."; exit 1; }
+
+DOMAIN="${1:-}"
+if [ -z "$DOMAIN" ] && [ -f "$ENVFILE" ]; then
+    DOMAIN="$(grep '^BASE_URL=' "$ENVFILE" | cut -d= -f2 | sed 's#^https\?://##')"
+fi
+[ -n "$DOMAIN" ] || { echo "Domain fehlt. Aufruf: bash install.sh todo.kartengriese.de"; exit 1; }
+
+echo "== Pakete"
+apt-get update -qq
+apt-get install -y -qq git python3 python3-venv sqlite3 iproute2 curl nginx certbot python3-certbot-nginx >/dev/null
+
+echo "== Benutzer und Ordner"
+id todo >/dev/null 2>&1 || useradd --system --home "$APPDIR" --shell /usr/sbin/nologin todo
+mkdir -p "$DATADIR" "$BACKUPDIR"
+chown todo:todo "$DATADIR"
+chmod 750 "$DATADIR" "$BACKUPDIR"
+
+echo "== Code von GitHub"
+if [ ! -d "$APPDIR/.git" ]; then
+    rm -rf "$APPDIR.neu"
+    git clone -q "$REPO" "$APPDIR.neu"
+    git -C "$APPDIR.neu" config core.sshCommand "$SSHCMD"
+    [ -d "$APPDIR/venv" ] && mv "$APPDIR/venv" "$APPDIR.neu/venv"
+    rm -rf "$APPDIR"
+    mv "$APPDIR.neu" "$APPDIR"
+else
+    git -C "$APPDIR" config core.sshCommand "$SSHCMD"
+    git -C "$APPDIR" fetch -q origin main
+    git -C "$APPDIR" reset -q --hard origin/main
+fi
+
+echo "== Python-Umgebung"
+[ -d "$APPDIR/venv" ] || python3 -m venv "$APPDIR/venv"
+"$APPDIR/venv/bin/pip" install -q --upgrade -r "$APPDIR/requirements.txt"
+
+echo "== Einstellungen"
+if [ ! -f "$ENVFILE" ]; then
+    PORT=5070
+    while ss -ltn | awk '{print $4}' | grep -qE ":$PORT\$"; do PORT=$((PORT + 1)); done
+    cat > "$ENVFILE" <<ENV
+TODO_PASSWORT=$(python3 -c 'import secrets; print(secrets.token_urlsafe(9))')
+SECRET_KEY=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+TODO_DB=$DATADIR/todo.db
+BASE_URL=https://$DOMAIN
+PORT=$PORT
+ENV
+    chmod 640 "$ENVFILE"
+    chgrp todo "$ENVFILE"
+fi
+PORT="$(grep '^PORT=' "$ENVFILE" | cut -d= -f2)"
+
+echo "== Dienst (Port $PORT)"
+cat > /etc/systemd/system/todo.service <<UNIT
+[Unit]
+Description=To-Do
+After=network.target
+
+[Service]
+User=todo
+Group=todo
+WorkingDirectory=$APPDIR
+EnvironmentFile=$ENVFILE
+ExecStart=$APPDIR/venv/bin/gunicorn -w 2 --timeout 60 -b 127.0.0.1:$PORT todo:app
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+echo "== Automatisches Update von GitHub (alle 5 Minuten)"
+cat > /etc/systemd/system/todo-update.service <<UNIT
+[Unit]
+Description=To-Do: Update von GitHub
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash $APPDIR/deploy/update.sh
+UNIT
+cat > /etc/systemd/system/todo-update.timer <<UNIT
+[Unit]
+Description=To-Do: alle 5 Minuten auf Updates pruefen
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target
+UNIT
+
+systemctl daemon-reload
+systemctl enable -q todo todo-update.timer
+systemctl restart todo
+systemctl start todo-update.timer
+
+echo "== Tägliches Backup nach $BACKUPDIR (14 Tage)"
+cat > /etc/cron.daily/todo-backup <<'CRON'
+#!/bin/sh
+sqlite3 /var/lib/todo/todo.db ".backup '/var/backups/todo/todo-$(date +%F).db'"
+find /var/backups/todo -name '*.db' -mtime +14 -delete
+CRON
+chmod 755 /etc/cron.daily/todo-backup
+
+echo "== nginx"
+NGINXCONF="/etc/nginx/sites-available/$DOMAIN"
+if [ ! -f "$NGINXCONF" ]; then
+    cat > "$NGINXCONF" <<NGINX
+server {
+    listen 80;
+    server_name $DOMAIN;
+    add_header X-Robots-Tag "noindex, nofollow" always;
+    location / {
+        proxy_pass http://127.0.0.1:$PORT;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+    }
+}
+NGINX
+    ln -sf "$NGINXCONF" "/etc/nginx/sites-enabled/$DOMAIN"
+fi
+nginx -t -q
+systemctl reload nginx
+
+echo "== HTTPS"
+if [ -d "/etc/letsencrypt/live/$DOMAIN" ]; then
+    echo "Zertifikat ist schon da."
+else
+    DNS_IP="$(getent ahostsv4 "$DOMAIN" | awk 'NR==1{print $1}' || true)"
+    if [ -z "$DNS_IP" ] || ! hostname -I | tr ' ' '\n' | grep -qx "$DNS_IP"; then
+        echo
+        echo "!! $DOMAIN zeigt noch nicht auf diesen Server (DNS: ${DNS_IP:-kein Eintrag})."
+        echo "!! DNS-Eintrag anlegen, ein paar Minuten warten und das Skript nochmal starten."
+        exit 1
+    fi
+    certbot --nginx -d "$DOMAIN" --redirect --non-interactive --agree-tos --register-unsafely-without-email -q
+fi
+
+sleep 1
+if curl -fsS -o /dev/null "http://127.0.0.1:$PORT/login"; then
+    echo
+    echo "Fertig: https://$DOMAIN"
+    echo "Passwort: $(grep '^TODO_PASSWORT=' "$ENVFILE" | cut -d= -f2)  (steht in $ENVFILE)"
+    echo "Updates: automatisch alle 5 Minuten von GitHub."
+else
+    echo "!! Die App antwortet nicht. Log ansehen mit:  journalctl -u todo -n 50"
+    exit 1
+fi
