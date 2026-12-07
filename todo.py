@@ -9,10 +9,13 @@ Umgebungsvariablen:
   SECRET_KEY     zufälliger String für die Session-Cookies
   TODO_DB        Pfad zur SQLite-Datei (Standard: todo.db neben dieser Datei)
 """
+import hmac
 import os
 import sqlite3
 import subprocess
-from datetime import date, timedelta
+import time
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from flask import Flask, abort, g, redirect, render_template, request, session, url_for
 from jinja2 import DictLoader
@@ -20,6 +23,9 @@ from jinja2 import DictLoader
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "bitte-aendern")
 app.permanent_session_lifetime = timedelta(days=365)
+# Cookie nur über HTTPS und nicht bei Anfragen von fremden Seiten mitschicken
+app.config.update(SESSION_COOKIE_SAMESITE="Lax",
+                  SESSION_COOKIE_SECURE=os.environ.get("BASE_URL", "").startswith("https://"))
 
 PASSWORT = os.environ.get("TODO_PASSWORT", "todo")
 DB = os.environ.get("TODO_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "todo.db"))
@@ -175,6 +181,11 @@ def unterpunkte_sql(wo):
         FROM punkt p WHERE {wo} ORDER BY p.erledigt IS NOT NULL, p.erledigt, p.id"""
 
 
+def heute():
+    """Heutiges Datum in deutscher Zeit (der Server läuft evtl. in UTC)."""
+    return datetime.now(ZoneInfo("Europe/Berlin")).date()
+
+
 VORFRISTEN = (28, 14)  # Tage vor der Veranstaltung: 1. und 2. Vorfrist
 WOCHENTAGE = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]
 
@@ -195,7 +206,7 @@ def tag(iso):
 
 @app.template_filter("abstand")
 def abstand(iso):
-    tage = (date.fromisoformat(iso) - date.today()).days
+    tage = (date.fromisoformat(iso) - heute()).days
     if tage == 0:
         return "heute"
     if tage == 1:
@@ -221,16 +232,16 @@ def vorfristen(datum_iso, form):
 
 def als_naechstes(veranstaltungen, anzahl=3):
     """Nächster Termin (Vorfrist oder Veranstaltung) je Veranstaltung, bei der noch etwas offen ist."""
-    heute = date.today().isoformat()
+    tag_heute = heute()
     liste = []
     for v in veranstaltungen:
         if not v["datum"] or v["gesamt"] == v["fertig"]:
             continue  # nichts mehr zu tun -> die nächste Veranstaltung rückt nach
         termine = sorted(t for t in [(v["vorfrist1"], "1. Vorfrist"), (v["vorfrist2"], "2. Vorfrist"),
                                      (v["datum"], "Termin")] if t[0])
-        termin, art = next((t for t in termine if t[0] >= heute), (v["datum"], "Termin"))
+        termin, art = next((t for t in termine if t[0] >= tag_heute.isoformat()), (v["datum"], "Termin"))
         liste.append({"v": v, "termin": termin, "art": art, "offen": v["gesamt"] - v["fertig"],
-                      "dringend": termin <= (date.today() + timedelta(days=7)).isoformat()})
+                      "dringend": termin <= (tag_heute + timedelta(days=7)).isoformat()})
     return sorted(liste, key=lambda e: e["termin"])[:anzahl]
 
 
@@ -263,13 +274,14 @@ def robots():
 def login():
     fehler = False
     if request.method == "POST":
-        if request.form.get("passwort") == PASSWORT:
+        if hmac.compare_digest(request.form.get("passwort", "").encode(), PASSWORT.encode()):
             session.permanent = True
             session["ok"] = True
             ziel = request.args.get("next") or "/"
             if not ziel.startswith("/") or ziel.startswith("//"):
                 ziel = "/"
             return redirect(ziel)
+        time.sleep(1)  # bremst Durchprobieren
         fehler = True
     return render_template("login.html", fehler=fehler)
 
@@ -289,7 +301,7 @@ def index():
     fertig = db().execute(LISTE_SQL.format("NOT", "v.datum DESC, v.id DESC")).fetchall()
     vorlagen = db().execute("SELECT * FROM vorlage ORDER BY name").fetchall()
     return render_template("index.html", offen=offen, fertig=fertig, vorlagen=vorlagen,
-                           naechstes=als_naechstes(offen), heute=date.today().isoformat())
+                           naechstes=als_naechstes(offen), heute=heute().isoformat())
 
 
 @app.route("/neu", methods=["POST"])
@@ -300,7 +312,7 @@ def neu():
         return redirect(url_for("index"))
     cur = db().execute(
         "INSERT INTO veranstaltung (titel, angelegt, datum, vorfrist1, vorfrist2) VALUES (?, ?, ?, ?, ?)",
-        (titel, date.today().isoformat(), tag_, *vorfristen(tag_, {})))
+        (titel, heute().isoformat(), tag_, *vorfristen(tag_, {})))
     punkte_anlegen(cur.lastrowid, vorlage_punkte(request.form.get("vorlage", type=int)))
     db().commit()
     return redirect(url_for("veranstaltung", vid=cur.lastrowid))
@@ -346,7 +358,7 @@ def veranstaltung_bearbeiten(vid):
 @app.route("/v/<int:vid>/abschliessen", methods=["POST"])
 def abschliessen(vid):
     v = veranstaltung_oder_404(vid)
-    wert = None if v["abgeschlossen"] else date.today().isoformat()
+    wert = None if v["abgeschlossen"] else heute().isoformat()
     db().execute("UPDATE veranstaltung SET abgeschlossen = ? WHERE id = ?", (wert, vid))
     db().commit()
     return redirect(url_for("index") if wert else url_for("veranstaltung", vid=vid))
@@ -367,7 +379,7 @@ def als_vorlage(vid):
 @app.route("/p/<int:pid>/haken", methods=["POST"])
 def haken(pid):
     p = punkt_oder_404(pid)
-    wert = None if p["erledigt"] else date.today().isoformat()
+    wert = None if p["erledigt"] else heute().isoformat()
     db().execute("UPDATE punkt SET erledigt = ? WHERE id = ?", (wert, pid))
     db().commit()
     if request.headers.get("X-Leise"):
@@ -512,7 +524,12 @@ document.addEventListener("submit", async e => {
   if (f.classList.contains("haken")) {
     e.preventDefault();
     const r = await fetch(f.action, {method: "POST", headers: {"X-Leise": "1"}});
-    if (r.ok) f.closest("li").classList.toggle("erledigt"); else f.submit();
+    if (!r.ok) return f.submit();
+    f.closest("li").classList.toggle("erledigt");
+    document.querySelectorAll("[data-zaehler]").forEach(z => {
+      const ul = document.getElementById(z.dataset.zaehler);
+      z.textContent = ul.querySelectorAll("li.erledigt").length + "/" + ul.children.length;
+    });
   } else if (f.dataset.frage && !confirm(f.dataset.frage)) {
     e.preventDefault();
   }
@@ -684,8 +701,8 @@ document.getElementById("datum").addEventListener("change", e => {
 {% macro unterpunkte() %}
 <div class="karte">
   {% if unter %}
-  <div class="kopf"><h2>{{ p.titel }}</h2><span class="meta">{{ unter|selectattr('erledigt')|list|length }}/{{ unter|length }}</span></div>
-  <ul class="liste" style="margin-top:.4rem">
+  <div class="kopf"><h2>{{ p.titel }}</h2><span class="meta" data-zaehler="unterliste">{{ unter|selectattr('erledigt')|list|length }}/{{ unter|length }}</span></div>
+  <ul class="liste" id="unterliste" style="margin-top:.4rem">
   {% for u in unter %}
     <li class="{{ 'erledigt' if u.erledigt }}" id="p{{ u.id }}">
       <form class="haken" method="post" action="{{ url_for('haken', pid=u.id) }}"><button aria-label="abhaken"></button></form>
