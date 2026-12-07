@@ -48,7 +48,10 @@ CREATE TABLE IF NOT EXISTS veranstaltung (
     titel         TEXT NOT NULL,
     notiz         TEXT NOT NULL DEFAULT '',
     angelegt      TEXT NOT NULL,
-    abgeschlossen TEXT
+    abgeschlossen TEXT,
+    datum         TEXT,
+    vorfrist1     TEXT,
+    vorfrist2     TEXT
 );
 CREATE TABLE IF NOT EXISTS punkt (
     id               INTEGER PRIMARY KEY,
@@ -84,15 +87,22 @@ def close_db(_):
         conn.close()
 
 
+def spalte_ergaenzen(conn, tabelle, spalte, art):
+    spalten = {r[1] for r in conn.execute(f"PRAGMA table_info({tabelle})")}
+    if spalten and spalte not in spalten:
+        try:
+            conn.execute(f"ALTER TABLE {tabelle} ADD COLUMN {spalte} {art}")
+            conn.commit()
+        except sqlite3.OperationalError:  # hat ein zweiter Worker gleichzeitig schon erledigt
+            pass
+
+
 def einrichten(conn):
     neu = not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'vorlage'").fetchone()
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'punkt'").fetchone():
-        if "eltern_id" not in {r[1] for r in conn.execute("PRAGMA table_info(punkt)")}:
-            try:
-                conn.execute("ALTER TABLE punkt ADD COLUMN eltern_id INTEGER REFERENCES punkt(id) ON DELETE CASCADE")
-                conn.commit()
-            except sqlite3.OperationalError:  # hat ein zweiter Worker gleichzeitig schon erledigt
-                pass
+    # Spalten, die nach der ersten Version dazugekommen sind
+    spalte_ergaenzen(conn, "punkt", "eltern_id", "INTEGER REFERENCES punkt(id) ON DELETE CASCADE")
+    for spalte in ("datum", "vorfrist1", "vorfrist2"):
+        spalte_ergaenzen(conn, "veranstaltung", spalte, "TEXT")
     conn.executescript(SCHEMA)
     if neu:  # nur beim allerersten Start: Beispiel-Vorlagen
         conn.executemany("INSERT INTO vorlage (name, punkte) VALUES (?, ?)", [
@@ -165,9 +175,63 @@ def unterpunkte_sql(wo):
         FROM punkt p WHERE {wo} ORDER BY p.erledigt IS NOT NULL, p.erledigt, p.id"""
 
 
+VORFRISTEN = (28, 14)  # Tage vor der Veranstaltung: 1. und 2. Vorfrist
+WOCHENTAGE = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]
+
+
 @app.template_filter("datum")
 def datum(iso):
     return date.fromisoformat(iso[:10]).strftime("%d.%m.%Y") if iso else ""
+
+
+@app.template_filter("tag")
+def tag(iso):
+    """2027-04-18 -> So 18.04.2027"""
+    if not iso:
+        return ""
+    d = date.fromisoformat(iso)
+    return f"{WOCHENTAGE[d.weekday()]} {d:%d.%m.%Y}"
+
+
+@app.template_filter("abstand")
+def abstand(iso):
+    tage = (date.fromisoformat(iso) - date.today()).days
+    if tage == 0:
+        return "heute"
+    if tage == 1:
+        return "morgen"
+    if tage == -1:
+        return "seit gestern"
+    return f"in {tage} Tagen" if tage > 0 else f"seit {-tage} Tagen"
+
+
+def iso_datum(wert):
+    try:
+        return date.fromisoformat((wert or "").strip()).isoformat()
+    except ValueError:
+        return None
+
+
+def vorfristen(datum_iso, form):
+    """Vorfristen aus dem Formular; leere Felder = automatisch 4 bzw. 2 Wochen vor dem Datum."""
+    d = date.fromisoformat(datum_iso)
+    return [iso_datum(form.get(f"vorfrist{i}")) or (d - timedelta(days=tage)).isoformat()
+            for i, tage in enumerate(VORFRISTEN, 1)]
+
+
+def als_naechstes(veranstaltungen, anzahl=3):
+    """Nächster Termin (Vorfrist oder Veranstaltung) je Veranstaltung, bei der noch etwas offen ist."""
+    heute = date.today().isoformat()
+    liste = []
+    for v in veranstaltungen:
+        if not v["datum"] or v["gesamt"] == v["fertig"]:
+            continue  # nichts mehr zu tun -> die nächste Veranstaltung rückt nach
+        termine = sorted(t for t in [(v["vorfrist1"], "1. Vorfrist"), (v["vorfrist2"], "2. Vorfrist"),
+                                     (v["datum"], "Termin")] if t[0])
+        termin, art = next((t for t in termine if t[0] >= heute), (v["datum"], "Termin"))
+        liste.append({"v": v, "termin": termin, "art": art, "offen": v["gesamt"] - v["fertig"],
+                      "dringend": termin <= (date.today() + timedelta(days=7)).isoformat()})
+    return sorted(liste, key=lambda e: e["termin"])[:anzahl]
 
 
 @app.context_processor
@@ -221,18 +285,22 @@ WHERE v.abgeschlossen IS {} NULL GROUP BY v.id ORDER BY {}
 
 @app.route("/")
 def index():
-    offen = db().execute(LISTE_SQL.format("", "v.angelegt, v.id")).fetchall()
-    fertig = db().execute(LISTE_SQL.format("NOT", "v.abgeschlossen DESC, v.id DESC")).fetchall()
+    offen = db().execute(LISTE_SQL.format("", "v.datum IS NULL, v.datum, v.id")).fetchall()
+    fertig = db().execute(LISTE_SQL.format("NOT", "v.datum DESC, v.id DESC")).fetchall()
     vorlagen = db().execute("SELECT * FROM vorlage ORDER BY name").fetchall()
-    return render_template("index.html", offen=offen, fertig=fertig, vorlagen=vorlagen)
+    return render_template("index.html", offen=offen, fertig=fertig, vorlagen=vorlagen,
+                           naechstes=als_naechstes(offen), heute=date.today().isoformat())
 
 
 @app.route("/neu", methods=["POST"])
 def neu():
     titel = request.form.get("titel", "").strip()
-    if not titel:
+    tag_ = iso_datum(request.form.get("datum"))
+    if not titel or not tag_:
         return redirect(url_for("index"))
-    cur = db().execute("INSERT INTO veranstaltung (titel, angelegt) VALUES (?, ?)", (titel, date.today().isoformat()))
+    cur = db().execute(
+        "INSERT INTO veranstaltung (titel, angelegt, datum, vorfrist1, vorfrist2) VALUES (?, ?, ?, ?, ?)",
+        (titel, date.today().isoformat(), tag_, *vorfristen(tag_, {})))
     punkte_anlegen(cur.lastrowid, vorlage_punkte(request.form.get("vorlage", type=int)))
     db().commit()
     return redirect(url_for("veranstaltung", vid=cur.lastrowid))
@@ -266,11 +334,13 @@ def veranstaltung_bearbeiten(vid):
             db().commit()
             return redirect(url_for("index"))
         titel = request.form.get("titel", "").strip() or v["titel"]
-        db().execute("UPDATE veranstaltung SET titel = ?, notiz = ? WHERE id = ?",
-                     (titel, request.form.get("notiz", "").strip(), vid))
+        tag_ = iso_datum(request.form.get("datum")) or v["datum"]
+        vf = vorfristen(tag_, request.form) if tag_ else [None, None]
+        db().execute("UPDATE veranstaltung SET titel = ?, notiz = ?, datum = ?, vorfrist1 = ?, vorfrist2 = ? WHERE id = ?",
+                     (titel, request.form.get("notiz", "").strip(), tag_, *vf, vid))
         db().commit()
         return redirect(url_for("veranstaltung", vid=vid))
-    return render_template("veranstaltung_bearbeiten.html", v=v)
+    return render_template("veranstaltung_bearbeiten.html", v=v, vorfristen=VORFRISTEN)
 
 
 @app.route("/v/<int:vid>/abschliessen", methods=["POST"])
@@ -420,6 +490,8 @@ details summary{cursor:pointer;color:var(--grau);padding:.2rem 0}
 .kopf a{color:var(--akzent);font-size:.9rem;text-decoration:none}
 .notiz{white-space:pre-line;color:var(--grau);margin:.4rem 0 0}
 .leer{color:var(--grau)}
+.dringend{color:var(--warn)}
+input[type=date]{min-height:2.75rem}
 .aktionen{display:flex;gap:.5rem;flex-wrap:wrap}
 .aktionen form{flex:1;min-width:10rem;margin:0}
 .aktionen button{margin-top:0}
@@ -461,12 +533,25 @@ document.addEventListener("submit", async e => {
 
 "index.html": """{% extends "base.html" %}
 {% block inhalt %}
+{% if naechstes %}
+<div class="karte">
+  <h2>Als Nächstes</h2>
+  <ul class="liste">
+  {% for n in naechstes %}
+    <li><a class="text" href="{{ url_for('veranstaltung', vid=n.v.id) }}">{{ n.v.titel }}
+      <span class="klein"><span class="{{ 'dringend' if n.dringend }}">{{ n.art }} {{ n.termin|abstand }}</span> · {{ n.offen }} offen</span></a>
+      <span class="meta">{{ n.termin|tag }}</span></li>
+  {% endfor %}
+  </ul>
+</div>
+{% endif %}
 
 <div class="karte">
   {% if offen %}
   <ul class="liste">
   {% for v in offen %}
     <li><a class="text" href="{{ url_for('veranstaltung', vid=v.id) }}">{{ v.titel }}
+      <span class="klein {{ 'dringend' if v.datum and v.datum < heute }}">{{ v.datum|tag if v.datum else 'noch kein Datum' }}</span>
       {% if v.gesamt %}<div class="balken"><i style="width:{{ (100 * v.fertig / v.gesamt)|round|int }}%"></i></div>{% endif %}</a>
       {% if v.gesamt %}<span class="meta">{{ v.fertig }}/{{ v.gesamt }}</span>{% endif %}</li>
   {% endfor %}
@@ -477,12 +562,16 @@ document.addEventListener("submit", async e => {
 <form class="karte" method="post" action="{{ url_for('neu') }}">
   <label for="titel" style="margin-top:0">Neue Veranstaltung</label>
   <input id="titel" name="titel" placeholder="z. B. Hochzeit Anna & Tim" required>
-  {% if vorlagen %}
-  <select name="vorlage" style="margin-top:.5rem">
-    <option value="">ohne Vorlage</option>
-    {% for t in vorlagen %}<option value="{{ t.id }}">Vorlage: {{ t.name }}</option>{% endfor %}
-  </select>
-  {% endif %}
+  <div class="zeile" style="margin-top:.5rem">
+    <input type="date" name="datum" required aria-label="Datum">
+    {% if vorlagen %}
+    <select name="vorlage">
+      <option value="">ohne Vorlage</option>
+      {% for t in vorlagen %}<option value="{{ t.id }}">{{ t.name }}</option>{% endfor %}
+    </select>
+    {% endif %}
+  </div>
+  <p class="klein">Vorfristen werden automatisch 4 und 2 Wochen vorher gesetzt.</p>
   <button>Anlegen</button>
 </form>
 
@@ -492,7 +581,7 @@ document.addEventListener("submit", async e => {
   <ul class="liste">
   {% for v in fertig %}
     <li><a class="text" href="{{ url_for('veranstaltung', vid=v.id) }}">{{ v.titel }}</a>
-      <span class="meta">{{ v.abgeschlossen|datum }}</span></li>
+      <span class="meta">{{ v.datum|datum }}</span></li>
   {% endfor %}
   </ul>
 </details>
@@ -504,6 +593,10 @@ document.addEventListener("submit", async e => {
 {% block inhalt %}
 <div class="karte">
   <div class="kopf"><h2>{{ v.titel }}</h2><a href="{{ url_for('veranstaltung_bearbeiten', vid=v.id) }}">Bearbeiten</a></div>
+  {% if v.datum %}
+  <p><strong>{{ v.datum|tag }}</strong> <span class="meta">{{ v.datum|abstand }}</span></p>
+  <p class="meta">Vorfristen: {{ v.vorfrist1|datum }} und {{ v.vorfrist2|datum }}</p>
+  {% else %}<p class="dringend">Noch kein Datum – bitte unter „Bearbeiten“ eintragen.</p>{% endif %}
   {% if v.abgeschlossen %}<p class="meta">Abgeschlossen am {{ v.abgeschlossen|datum }}</p>{% endif %}
   {% if v.notiz %}<p class="notiz">{{ v.notiz }}</p>{% endif %}
 </div>
@@ -550,11 +643,28 @@ document.addEventListener("submit", async e => {
 <form class="karte" method="post">
   <label for="titel" style="margin-top:0">Veranstaltung</label>
   <input id="titel" name="titel" value="{{ v.titel }}" required>
+  <label for="datum">Datum</label>
+  <input id="datum" type="date" name="datum" value="{{ v.datum or '' }}" required>
+  <div class="zeile">
+    <div><label for="vorfrist1">1. Vorfrist</label><input id="vorfrist1" type="date" name="vorfrist1" value="{{ v.vorfrist1 or '' }}"></div>
+    <div><label for="vorfrist2">2. Vorfrist</label><input id="vorfrist2" type="date" name="vorfrist2" value="{{ v.vorfrist2 or '' }}"></div>
+  </div>
+  <p class="klein">Beim Ändern des Datums werden die Vorfristen wieder auf 4 und 2 Wochen vorher gesetzt.</p>
   <label for="notiz">Notiz</label>
-  <textarea id="notiz" name="notiz" placeholder="Datum, Ort, Wer kommt mit …">{{ v.notiz }}</textarea>
+  <textarea id="notiz" name="notiz" placeholder="Ort, Uhrzeit, wer kommt mit …">{{ v.notiz }}</textarea>
   <button>Speichern</button>
   <a class="knopf zweit" href="{{ url_for('veranstaltung', vid=v.id) }}">Abbrechen</a>
 </form>
+<script>
+document.getElementById("datum").addEventListener("change", e => {
+  if (!e.target.value) return;
+  for (const [id, tage] of [["vorfrist1", {{ vorfristen[0] }}], ["vorfrist2", {{ vorfristen[1] }}]]) {
+    const d = new Date(e.target.value + "T12:00:00");
+    d.setDate(d.getDate() - tage);
+    document.getElementById(id).value = d.toISOString().slice(0, 10);
+  }
+});
+</script>
 <form method="post" data-frage="Veranstaltung „{{ v.titel }}“ mit allen To-Dos löschen?">
   <button class="warn" name="loeschen" value="1">Veranstaltung löschen</button>
 </form>
