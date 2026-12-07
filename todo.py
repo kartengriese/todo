@@ -348,8 +348,8 @@ form.haken{margin:0;flex:none}
 form.haken button{width:1.6rem;height:1.6rem;margin:0;padding:0;border:2px solid var(--grau);border-radius:5px;background:#fff;position:relative}
 li.erledigt form.haken button{background:var(--akzent);border-color:var(--akzent)}
 li.erledigt form.haken button::after{content:"";position:absolute;left:.45rem;top:.18rem;width:.35rem;height:.7rem;border:solid #fff;border-width:0 2px 2px 0;transform:rotate(45deg)}
-li.erledigt a.text{color:var(--grau);text-decoration:line-through}
-li.erledigt .klein{text-decoration:none}
+li.erledigt a.text{color:var(--grau)}
+li.erledigt a.text .t{text-decoration:line-through}
 .notizpunkt{color:var(--grau);font-size:.8rem;margin-left:.3rem}
 details summary{cursor:pointer;color:var(--grau);padding:.2rem 0}
 .kopf{display:flex;gap:.8rem;align-items:baseline}
@@ -451,7 +451,7 @@ document.addEventListener("submit", async e => {
   {% for p in punkte %}
     <li class="{{ 'erledigt' if p.erledigt }}" id="p{{ p.id }}">
       <form class="haken" method="post" action="{{ url_for('haken', pid=p.id) }}"><button aria-label="abhaken"></button></form>
-      <a class="text" href="{{ url_for('punkt', pid=p.id) }}">{{ p.titel }}{% if p.notiz %}<span class="klein">{{ p.notiz }}</span>{% endif %}</a>
+      <a class="text" href="{{ url_for('punkt', pid=p.id) }}"><span class="t">{{ p.titel }}</span>{% if p.notiz %}<span class="klein">{{ p.notiz }}</span>{% endif %}</a>
     </li>
   {% endfor %}
   </ul>
