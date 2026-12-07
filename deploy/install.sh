@@ -100,7 +100,10 @@ ENV
     chmod 640 "$ENVFILE"
     chgrp todo "$ENVFILE"
 fi
+# eigenes ntfy-Thema für die Erinnerungen (zufälliger Name = nur für dich)
+grep -q '^NTFY_THEMA=' "$ENVFILE" || echo "NTFY_THEMA=todo-$(python3 -c 'import secrets; print(secrets.token_hex(12))')" >> "$ENVFILE"
 PORT="$(grep '^PORT=' "$ENVFILE" | cut -d= -f2)"
+THEMA="$(grep '^NTFY_THEMA=' "$ENVFILE" | cut -d= -f2)"
 
 echo "== Dienst (Port $PORT)"
 cat > /etc/systemd/system/todo.service <<UNIT
@@ -141,10 +144,35 @@ OnUnitActiveSec=5min
 WantedBy=timers.target
 UNIT
 
+echo "== Erinnerungen per ntfy (täglich 8 Uhr)"
+cat > /etc/systemd/system/todo-erinnern.service <<UNIT
+[Unit]
+Description=To-Do: Vorfristen und Termine per ntfy melden
+
+[Service]
+Type=oneshot
+User=todo
+Group=todo
+WorkingDirectory=$APPDIR
+EnvironmentFile=$ENVFILE
+ExecStart=$APPDIR/venv/bin/python todo.py erinnern
+UNIT
+cat > /etc/systemd/system/todo-erinnern.timer <<UNIT
+[Unit]
+Description=To-Do: taeglich um 8 Uhr an Fristen erinnern
+
+[Timer]
+OnCalendar=*-*-* 08:00:00 Europe/Berlin
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
+
 systemctl daemon-reload
-systemctl enable -q todo todo-update.timer
+systemctl enable -q todo todo-update.timer todo-erinnern.timer
 systemctl restart todo
-systemctl start todo-update.timer
+systemctl start todo-update.timer todo-erinnern.timer
 
 echo "== Tägliches Backup nach $BACKUPDIR (14 Tage)"
 cat > /etc/cron.daily/todo-backup <<'CRON'
@@ -195,6 +223,14 @@ if curl -fsS -o /dev/null "http://127.0.0.1:$PORT/login"; then
     echo "Fertig: https://$DOMAIN"
     echo "Passwort: $(grep '^TODO_PASSWORT=' "$ENVFILE" | cut -d= -f2)  (steht in $ENVFILE)"
     echo "Updates: automatisch alle 5 Minuten von GitHub."
+    echo
+    echo "Erinnerungen: in der ntfy-App das Thema abonnieren:  $THEMA"
+    if systemd-run --wait --quiet -p User=todo -p Group=todo -p EnvironmentFile="$ENVFILE" \
+            -p WorkingDirectory="$APPDIR" "$APPDIR/venv/bin/python" todo.py testpush; then
+        echo "Eine Testnachricht ist unterwegs."
+    else
+        echo "!! Testnachricht ging nicht raus (ntfy nicht erreichbar?)."
+    fi
 else
     echo "!! Die App antwortet nicht. Log ansehen mit:  journalctl -u todo -n 50"
     exit 1

@@ -3,17 +3,25 @@
 Installieren:  pip install flask
 Starten:       python todo.py            (lokal, Port 5070)
 Server:        gunicorn -w 2 -b 127.0.0.1:5070 todo:app
+Erinnerungen:  python todo.py erinnern    (täglich per Timer; schickt Vorfristen und Termine per ntfy)
+Testnachricht: python todo.py testpush
 
 Umgebungsvariablen:
   TODO_PASSWORT  Passwort für den Login (Standard: todo)
   SECRET_KEY     zufälliger String für die Session-Cookies
   TODO_DB        Pfad zur SQLite-Datei (Standard: todo.db neben dieser Datei)
+  BASE_URL       Adresse der App, z. B. https://todo.kartengriese.de (für den Link in der Nachricht)
+  NTFY_THEMA     ntfy-Thema für die Erinnerungen (ohne Thema keine Nachrichten)
+  NTFY_SERVER    ntfy-Server (Standard: https://ntfy.sh)
 """
 import hmac
+import json
 import os
 import sqlite3
 import subprocess
+import sys
 import time
+import urllib.request
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -28,6 +36,9 @@ app.config.update(SESSION_COOKIE_SAMESITE="Lax",
                   SESSION_COOKIE_SECURE=os.environ.get("BASE_URL", "").startswith("https://"))
 
 PASSWORT = os.environ.get("TODO_PASSWORT", "todo")
+BASE_URL = os.environ.get("BASE_URL", "").rstrip("/")
+NTFY_THEMA = os.environ.get("NTFY_THEMA", "").strip()
+NTFY_SERVER = os.environ.get("NTFY_SERVER", "https://ntfy.sh").rstrip("/")
 DB = os.environ.get("TODO_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "todo.db"))
 
 
@@ -68,6 +79,12 @@ CREATE TABLE IF NOT EXISTS punkt (
     eltern_id        INTEGER REFERENCES punkt(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS ix_punkt ON punkt(veranstaltung_id);
+CREATE TABLE IF NOT EXISTS erinnert (
+    veranstaltung_id INTEGER NOT NULL REFERENCES veranstaltung(id) ON DELETE CASCADE,
+    art              TEXT NOT NULL,
+    termin           TEXT NOT NULL,
+    PRIMARY KEY (veranstaltung_id, art, termin)
+);
 CREATE TABLE IF NOT EXISTS vorlage (
     id     INTEGER PRIMARY KEY,
     name   TEXT NOT NULL,
@@ -762,5 +779,68 @@ document.getElementById("datum").addEventListener("change", e => {
 
 app.jinja_loader = DictLoader(TEMPLATES)
 
+# ---------------------------------------------------------------- Erinnerungen per ntfy
+
+NACHHOLEN = 2  # Tage: war der Server am Fristtag aus, wird die Erinnerung so lange nachgeholt
+
+
+def push(titel, text, link=None, wichtig=False):
+    if not NTFY_THEMA:
+        print("NTFY_THEMA fehlt – keine Nachricht gesendet.")
+        return False
+    nachricht = {"topic": NTFY_THEMA, "title": titel, "message": text, "priority": 4 if wichtig else 3,
+                 "tags": ["date"]}
+    if link:
+        nachricht["click"] = link
+    anfrage = urllib.request.Request(NTFY_SERVER + "/", data=json.dumps(nachricht).encode(),
+                                     headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(anfrage, timeout=15) as antwort:
+            return antwort.status == 200
+    except OSError as fehler:
+        print(f"ntfy nicht erreichbar: {fehler}")
+        return False
+
+
+def erinnern():
+    """Eine Nachricht je fälliger Vorfrist bzw. Termin – nur bei offenen To-Dos und jede nur einmal."""
+    tag_heute = heute()
+    von = (tag_heute - timedelta(days=NACHHOLEN)).isoformat()
+    offen = db().execute(LISTE_SQL.format("", "v.datum, v.id")).fetchall()
+    gesendet = 0
+    for v in offen:
+        if not v["datum"] or v["gesamt"] == v["fertig"]:
+            continue
+        for art, termin in (("1. Vorfrist", v["vorfrist1"]), ("2. Vorfrist", v["vorfrist2"]), ("Termin", v["datum"])):
+            if not termin or not (von <= termin <= tag_heute.isoformat()):
+                continue
+            if db().execute("SELECT 1 FROM erinnert WHERE veranstaltung_id = ? AND art = ? AND termin = ?",
+                            (v["id"], art, termin)).fetchone():
+                continue
+            punkte = [r["titel"] for r in db().execute(
+                "SELECT titel FROM punkt WHERE veranstaltung_id = ? AND eltern_id IS NULL AND erledigt IS NULL ORDER BY id",
+                (v["id"],))]
+            liste = "\n".join(f"– {t}" for t in punkte[:8]) + (f"\n+ {len(punkte) - 8} weitere" if len(punkte) > 8 else "")
+            if art == "Termin":
+                titel = f"Heute: {v['titel']}" if termin == tag_heute.isoformat() else f"Termin war: {v['titel']}"
+            else:
+                titel = f"{art}: {v['titel']}"
+            text = f"{tag(v['datum'])} ({abstand(v['datum'])}) – {len(punkte)} offen:\n{liste}"
+            link = f"{BASE_URL}/v/{v['id']}" if BASE_URL else None
+            if push(titel, text, link, wichtig=(art == "Termin")):
+                db().execute("INSERT INTO erinnert (veranstaltung_id, art, termin) VALUES (?, ?, ?)",
+                             (v["id"], art, termin))
+                db().commit()
+                gesendet += 1
+    print(f"{gesendet} Erinnerung(en) gesendet.")
+
+
 if __name__ == "__main__":
-    app.run(debug=True, port=int(os.environ.get("PORT", 5070)))
+    befehl = sys.argv[1] if len(sys.argv) > 1 else ""
+    if befehl == "erinnern":
+        with app.app_context():
+            erinnern()
+    elif befehl == "testpush":
+        sys.exit(0 if push("To-Do", "Testnachricht – Erinnerungen kommen hier an.", BASE_URL or None) else 1)
+    else:
+        app.run(debug=True, port=int(os.environ.get("PORT", 5070)))

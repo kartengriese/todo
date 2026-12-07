@@ -16,7 +16,8 @@ Danach aktualisiert sich der Server alle 5 Minuten selbst von `main`.
 
 - Einstellungen und Passwort: `/etc/todo.env` (Passwort wird bei der Installation abgefragt, ändern mit `bash /opt/todo/deploy/install.sh --passwort`)
 - Daten: `/var/lib/todo/todo.db`, tägliches Backup nach `/var/backups/todo/`
-- Log: `journalctl -u todo`, Updates: `journalctl -u todo-update`
+- Erinnerungen: täglich 8 Uhr per ntfy an Vorfristen und Termin (nur bei offenen To-Dos); Thema steht als `NTFY_THEMA` in `/etc/todo.env`; `bash /opt/todo/deploy/install.sh` erneut ausführen schickt eine Testnachricht
+- Log: `journalctl -u todo`, Updates: `journalctl -u todo-update`, Erinnerungen: `journalctl -u todo-erinnern`
 
 ## Lokal
 
