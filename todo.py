@@ -339,7 +339,12 @@ def als_naechstes(veranstaltungen, anzahl=3):
             termin, art = v["bis"], "Läuft, Ende"
         liste.append({"v": v, "termin": termin, "art": art, "offen": v["gesamt"] - v["fertig"],
                       "dringend": termin <= (tag_heute + timedelta(days=7)).isoformat()})
-    return sorted(liste, key=lambda e: e["termin"])[:anzahl]
+    naechste = sorted(liste, key=lambda e: e["termin"])[:anzahl]
+    for e in naechste:  # Zusammenfassung: offene To-Dos, bei Unterpunkten mit Stand
+        e["schritte"] = [p["titel"] + (f" ({p['unter_fertig']}/{p['unter']})" if p["unter"] else "")
+                         for p in db().execute(unterpunkte_sql(
+                             "p.veranstaltung_id = ? AND p.eltern_id IS NULL AND p.erledigt IS NULL"), (e["v"]["id"],))]
+    return naechste
 
 
 # Schlüssel -> (Anzeige, Monate, Tage)
@@ -699,6 +704,7 @@ details summary{cursor:pointer;color:var(--grau);padding:.2rem 0}
 .notiz{white-space:pre-line;color:var(--grau);margin:.4rem 0 0}
 .leer{color:var(--grau)}
 .dringend{color:var(--warn)}
+.schritte{color:var(--text);margin-top:.15rem}
 input[type=date]{min-height:2.75rem}
 .aktionen{display:flex;gap:.5rem;flex-wrap:wrap}
 .aktionen form{flex:1;min-width:10rem;margin:0}
@@ -752,7 +758,8 @@ document.addEventListener("submit", async e => {
   <ul class="liste">
   {% for n in naechstes %}
     <li><a class="text" href="{{ url_for('veranstaltung', vid=n.v.id) }}">{{ n.v.titel }}
-      <span class="klein"><span class="{{ 'dringend' if n.dringend }}">{{ n.art }} {{ n.termin|abstand }}</span> · {{ n.offen }} offen</span></a>
+      <span class="klein"><span class="{{ 'dringend' if n.dringend }}">{{ n.art }} {{ n.termin|abstand }}</span> · {{ n.offen }} offen</span>
+      <span class="klein schritte">{{ n.schritte|join(', ') }}</span></a>
       <span class="meta">{{ n.termin|tag }}</span></li>
   {% endfor %}
   </ul>
