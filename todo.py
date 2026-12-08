@@ -16,7 +16,9 @@ Umgebungsvariablen:
 """
 import hmac
 import json
+import math
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -78,7 +80,10 @@ CREATE TABLE IF NOT EXISTS punkt (
     titel            TEXT NOT NULL,
     notiz            TEXT NOT NULL DEFAULT '',
     erledigt         TEXT,
-    eltern_id        INTEGER REFERENCES punkt(id) ON DELETE CASCADE
+    eltern_id        INTEGER REFERENCES punkt(id) ON DELETE CASCADE,
+    menge            REAL,
+    einheit          TEXT,
+    tage             INTEGER
 );
 CREATE INDEX IF NOT EXISTS ix_punkt ON punkt(veranstaltung_id);
 CREATE TABLE IF NOT EXISTS erinnert (
@@ -126,6 +131,8 @@ def einrichten(conn):
     neu = not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'vorlage'").fetchone()
     # Spalten, die nach der ersten Version dazugekommen sind
     spalte_ergaenzen(conn, "punkt", "eltern_id", "INTEGER REFERENCES punkt(id) ON DELETE CASCADE")
+    for spalte, art in (("menge", "REAL"), ("einheit", "TEXT"), ("tage", "INTEGER")):
+        spalte_ergaenzen(conn, "punkt", spalte, art)
     for spalte, art in (("datum", "TEXT"), ("vorfrist1", "TEXT"), ("vorfrist2", "TEXT"),
                         ("wiederholung", "TEXT NOT NULL DEFAULT ''"), ("vorgaenger_id", "INTEGER")):
         spalte_ergaenzen(conn, "veranstaltung", spalte, art)
@@ -174,15 +181,57 @@ def vorlagentext(gliederung):
     return "\n".join(t + "".join(f"\n- {u}" for u in unter) for t, unter in gliederung)
 
 
+# Mengen in Packlisten: "Socken 1 pro Tag", "Pullover 0,5 pro Tag", "Schlafshirt pro Nacht", "Hemd 1/Tag"
+REGEL = re.compile(r"^(?P<name>.+?)\s+\(?(?:(?P<menge>\d+(?:[.,]\d+)?)\s*[x×]?\s*)?(?:(?:pro|je)\s+|/\s*)"
+                   r"(?P<einheit>tag|nacht)\)?$", re.IGNORECASE)
+
+
+def regel_lesen(text):
+    """'Socken 1 pro Tag' -> ('Socken', 1.0, 'tag'); ohne Regel -> (text, None, None)."""
+    m = REGEL.match(text.strip())
+    if not m:
+        return text.strip(), None, None
+    return m["name"].strip(), float((m["menge"] or "1").replace(",", ".")), m["einheit"].lower()
+
+
+def regel_text(menge, einheit):
+    if not menge or einheit not in ("tag", "nacht"):
+        return ""
+    zahl = f"{menge:g}".replace(".", ",")
+    return f"{zahl} pro {'Tag' if einheit == 'tag' else 'Nacht'}"
+
+
+def mit_regel(p):
+    """Titel samt Mengenregel, so wie er in einer Vorlage steht."""
+    regel = regel_text(p["menge"], p["einheit"])
+    return f"{p['titel']} {regel}" if regel else p["titel"]
+
+
+def anzahl(u, tage):
+    """Stückzahl für die Packliste: pro Tag = Tage, pro Nacht = Tage − 1, immer aufgerundet."""
+    if tage is None or not u["menge"] or u["einheit"] not in ("tag", "nacht"):
+        return None
+    faktor = tage if u["einheit"] == "tag" else max(tage - 1, 0)
+    return math.ceil(u["menge"] * faktor - 1e-9)
+
+
+def gliederung_von(vid):
+    """Alle To-Dos einer Veranstaltung als [(Titel, [Unterpunkte])], mit Mengenregeln."""
+    alle = db().execute("SELECT * FROM punkt WHERE veranstaltung_id = ? ORDER BY id", (vid,)).fetchall()
+    return [(mit_regel(p), [mit_regel(u) for u in alle if u["eltern_id"] == p["id"]]) for p in alle if not p["eltern_id"]]
+
+
 def punkte_anlegen(vid, gliederung, eltern_id=None):
     """Legt To-Dos samt Unterpunkten an; was es (gleich geschrieben) schon gibt, wird nicht doppelt angelegt."""
     sql = "SELECT id, titel FROM punkt WHERE veranstaltung_id = ? AND eltern_id IS ?"
     da = {r["titel"].casefold(): r["id"] for r in db().execute(sql, (vid, eltern_id))}
-    for titel, unter in gliederung:
+    for text, unter in gliederung:
+        titel, menge, einheit = regel_lesen(text)
         pid = da.get(titel.casefold())
         if pid is None:
-            pid = db().execute("INSERT INTO punkt (veranstaltung_id, titel, eltern_id) VALUES (?, ?, ?)",
-                               (vid, titel, eltern_id)).lastrowid
+            pid = db().execute(
+                "INSERT INTO punkt (veranstaltung_id, titel, eltern_id, menge, einheit) VALUES (?, ?, ?, ?, ?)",
+                (vid, titel, eltern_id, menge, einheit)).lastrowid
             da[titel.casefold()] = pid
         if unter:
             punkte_anlegen(vid, [(u, []) for u in unter], pid)
@@ -317,9 +366,7 @@ def folgetermin_anlegen(v):
         "INSERT INTO veranstaltung (titel, notiz, angelegt, datum, vorfrist1, vorfrist2, wiederholung, vorgaenger_id)"
         " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         (v["titel"], v["notiz"], heute().isoformat(), neu.isoformat(), *fristen, v["wiederholung"], v["id"]))
-    alle = db().execute("SELECT id, titel, eltern_id FROM punkt WHERE veranstaltung_id = ? ORDER BY id", (v["id"],)).fetchall()
-    punkte_anlegen(cur.lastrowid, [(p["titel"], [u["titel"] for u in alle if u["eltern_id"] == p["id"]])
-                                   for p in alle if not p["eltern_id"]])
+    punkte_anlegen(cur.lastrowid, gliederung_von(v["id"]))
     return cur.lastrowid
 
 
@@ -470,9 +517,7 @@ def abschliessen(vid):
 @app.route("/v/<int:vid>/als-vorlage", methods=["POST"])
 def als_vorlage(vid):
     v = veranstaltung_oder_404(vid)
-    alle = db().execute("SELECT id, titel, eltern_id FROM punkt WHERE veranstaltung_id = ? ORDER BY id", (vid,)).fetchall()
-    gliederung = [(p["titel"], [u["titel"] for u in alle if u["eltern_id"] == p["id"]]) for p in alle if not p["eltern_id"]]
-    cur = db().execute("INSERT INTO vorlage (name, punkte) VALUES (?, ?)", (v["titel"], vorlagentext(gliederung)))
+    cur = db().execute("INSERT INTO vorlage (name, punkte) VALUES (?, ?)", (v["titel"], vorlagentext(gliederung_von(vid))))
     db().commit()
     return redirect(url_for("vorlage", vid=cur.lastrowid))
 
@@ -504,15 +549,31 @@ def punkt(pid):
         if request.form.get("loeschen"):
             db().execute("DELETE FROM punkt WHERE id = ?", (pid,))
         else:
-            titel = request.form.get("titel", "").strip() or p["titel"]
-            db().execute("UPDATE punkt SET titel = ?, notiz = ? WHERE id = ?",
-                         (titel, request.form.get("notiz", "").strip(), pid))
+            titel, menge, einheit = regel_lesen(request.form.get("titel", "") or p["titel"])
+            if "einheit" in request.form:  # Unterpunkt: Menge aus den eigenen Feldern
+                einheit = request.form["einheit"] if request.form["einheit"] in ("tag", "nacht") else None
+                try:
+                    menge = float(request.form.get("menge", "").replace(",", ".")) if einheit else None
+                except ValueError:
+                    menge = 1.0
+            db().execute("UPDATE punkt SET titel = ?, notiz = ?, menge = ?, einheit = ? WHERE id = ?",
+                         (titel or p["titel"], request.form.get("notiz", "").strip(), menge, einheit, pid))
         db().commit()
         return redirect(zurueck(p))
     eltern = punkt_oder_404(p["eltern_id"]) if p["eltern_id"] else None
     unter = [] if eltern else db().execute(unterpunkte_sql("p.eltern_id = ?"), (pid,)).fetchall()
     return render_template("punkt.html", p=p, v=veranstaltung_oder_404(p["veranstaltung_id"]),
-                           eltern=eltern, unter=unter)
+                           eltern=eltern, unter=unter, anzahl=anzahl, regel_text=regel_text,
+                           mit_mengen=any(u["menge"] for u in unter))
+
+
+@app.route("/p/<int:pid>/tage", methods=["POST"])
+def tage_setzen(pid):
+    punkt_oder_404(pid)
+    tage = request.form.get("tage", type=int)
+    db().execute("UPDATE punkt SET tage = ? WHERE id = ?", (tage if tage and tage > 0 else None, pid))
+    db().commit()
+    return redirect(url_for("punkt", pid=pid))
 
 
 @app.route("/p/<int:pid>/unterpunkte", methods=["POST"])
@@ -805,6 +866,18 @@ document.getElementById("datum").addEventListener("change", e => {
 <form class="karte" method="post">
   <label for="titel" style="margin-top:0">{{ 'Unterpunkt' if eltern else 'To-Do' }}</label>
   <input id="titel" name="titel" value="{{ p.titel }}" required>
+  {% if eltern %}
+  <div class="zeile">
+    <div><label for="menge">Menge</label>
+      <input id="menge" name="menge" type="number" step="0.5" min="0" inputmode="decimal" value="{{ '%g'|format(p.menge) if p.menge else 1 }}"></div>
+    <div><label for="einheit">Mitnehmen</label>
+      <select id="einheit" name="einheit">
+        <option value="">fest, nicht rechnen</option>
+        <option value="tag" {{ 'selected' if p.einheit == 'tag' }}>pro Tag</option>
+        <option value="nacht" {{ 'selected' if p.einheit == 'nacht' }}>pro Nacht</option>
+      </select></div>
+  </div>
+  {% endif %}
   <label for="notiz">Notiz</label>
   <textarea id="notiz" name="notiz" placeholder="Links, Preise, Bestellnummer …">{{ p.notiz }}</textarea>
   {% if p.erledigt %}<p class="meta">Erledigt am {{ p.erledigt|datum }}</p>{% endif %}
@@ -815,17 +888,27 @@ document.getElementById("datum").addEventListener("change", e => {
 <div class="karte">
   {% if unter %}
   <div class="kopf"><h2>{{ p.titel }}</h2><span class="meta" data-zaehler="unterliste">{{ unter|selectattr('erledigt')|list|length }}/{{ unter|length }}</span></div>
+  {% if mit_mengen %}
+  <form method="post" action="{{ url_for('tage_setzen', pid=p.id) }}" style="margin:.2rem 0">
+    <label for="tage">Reisetage</label>
+    <div class="zeile"><input id="tage" type="number" name="tage" min="1" inputmode="numeric" value="{{ p.tage or '' }}"
+      placeholder="Wie viele Tage?" aria-label="Tage"><button class="zweit">Berechnen</button></div>
+    {% if p.tage %}<p class="klein">{{ p.tage }} {{ 'Tag' if p.tage == 1 else 'Tage' }}, {{ p.tage - 1 }} {{ 'Nacht' if p.tage == 2 else 'Nächte' }}</p>{% endif %}
+  </form>
+  {% endif %}
   <ul class="liste" id="unterliste" style="margin-top:.4rem">
-  {% for u in unter %}
+  {% for u in unter %}{% set n = anzahl(u, p.tage) %}
     <li class="{{ 'erledigt' if u.erledigt }}" id="p{{ u.id }}">
       <form class="haken" method="post" action="{{ url_for('haken', pid=u.id) }}"><button aria-label="abhaken"></button></form>
-      <a class="text" href="{{ url_for('punkt', pid=u.id) }}"><span class="t">{{ u.titel }}</span>{% if u.notiz %}<span class="klein">{{ u.notiz }}</span>{% endif %}</a>
+      <a class="text" href="{{ url_for('punkt', pid=u.id) }}"><span class="t">{% if n is not none %}<strong>{{ n }}×</strong> {% endif %}{{ u.titel }}</span>
+        {% if u.menge and n is none %}<span class="klein">{{ regel_text(u.menge, u.einheit) }}</span>{% endif %}
+        {% if u.notiz %}<span class="klein">{{ u.notiz }}</span>{% endif %}</a>
     </li>
   {% endfor %}
   </ul>
   {% else %}<label style="margin-top:0">Unterpunkte, z. B. was in den Koffer kommt</label>{% endif %}
   <form method="post" action="{{ url_for('unterpunkte_dazu', pid=p.id) }}" id="neu" style="margin-top:.6rem">
-    <div class="zeile"><input name="titel" placeholder="Neuer Unterpunkt" autocomplete="off"><button>+</button></div>
+    <div class="zeile"><input name="titel" placeholder="z. B. Socken 1 pro Tag" autocomplete="off"><button>+</button></div>
   </form>
 </div>
 {% endmacro %}
@@ -862,8 +945,8 @@ document.getElementById("datum").addEventListener("change", e => {
 <form class="karte" method="post">
   <label for="name" style="margin-top:0">Vorlage</label>
   <input id="name" name="name" value="{{ v.name }}" required>
-  <label for="punkte">Ein To-Do pro Zeile, Unterpunkte mit „-“ davor</label>
-  <textarea id="punkte" name="punkte" rows="14" placeholder="Koffer packen&#10;- Hemden&#10;- Ladekabel" {{ 'autofocus' if not v.punkte }}>{{ v.punkte }}</textarea>
+  <label for="punkte">Ein To-Do pro Zeile, Unterpunkte mit „-“ davor, Mengen z. B. „- Socken 1 pro Tag“</label>
+  <textarea id="punkte" name="punkte" rows="14" placeholder="Koffer packen&#10;- Socken 1 pro Tag&#10;- Schlafshirt pro Nacht&#10;- Ladekabel" {{ 'autofocus' if not v.punkte }}>{{ v.punkte }}</textarea>
   <button>Speichern</button>
   <a class="knopf zweit" href="{{ url_for('vorlagen') }}">Abbrechen</a>
 </form>
