@@ -98,6 +98,13 @@ CREATE TABLE IF NOT EXISTS vorlage (
     name   TEXT NOT NULL,
     punkte TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS notiz (
+    id               INTEGER PRIMARY KEY,
+    veranstaltung_id INTEGER NOT NULL REFERENCES veranstaltung(id) ON DELETE CASCADE,
+    text             TEXT NOT NULL,
+    angelegt         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_notiz ON notiz(veranstaltung_id);
 """
 
 
@@ -466,7 +473,8 @@ def login():
 # ---------------------------------------------------------------- Veranstaltungen
 
 LISTE_SQL = """
-SELECT v.*, COUNT(p.id) AS gesamt, COUNT(p.erledigt) AS fertig
+SELECT v.*, COUNT(p.id) AS gesamt, COUNT(p.erledigt) AS fertig,
+    (SELECT COUNT(*) FROM notiz n WHERE n.veranstaltung_id = v.id) AS notizen
 FROM veranstaltung v LEFT JOIN punkt p ON p.veranstaltung_id = v.id AND p.eltern_id IS NULL
 WHERE v.abgeschlossen IS {} NULL GROUP BY v.id ORDER BY {}
 """
@@ -503,8 +511,9 @@ def veranstaltung(vid):
     vorlagen = db().execute("SELECT * FROM vorlage ORDER BY name").fetchall()
     naechster = naechster_termin(v["datum"], v["wiederholung"], date.fromisoformat(v["datum"]) + timedelta(days=1)) \
         if v["wiederholung"] in WIEDERHOLUNGEN and v["datum"] else None
+    notizen = db().execute("SELECT * FROM notiz WHERE veranstaltung_id = ? ORDER BY id DESC", (vid,)).fetchall()
     return render_template("veranstaltung.html", v=v, punkte=punkte, vorlagen=vorlagen, naechster=naechster,
-                           fertig=sum(1 for p in punkte if p["erledigt"]))
+                           notizen=notizen, fertig=sum(1 for p in punkte if p["erledigt"]))
 
 
 @app.route("/v/<int:vid>/punkte", methods=["POST"])
@@ -623,6 +632,33 @@ def unterpunkte_dazu(pid):
     return redirect(url_for("punkt", pid=pid) + "#neu")
 
 
+# ---------------------------------------------------------------- Notizen
+
+@app.route("/v/<int:vid>/notizen", methods=["POST"])
+def notiz_dazu(vid):
+    veranstaltung_oder_404(vid)
+    text = request.form.get("text", "").strip()
+    if text:
+        db().execute("INSERT INTO notiz (veranstaltung_id, text, angelegt) VALUES (?, ?, ?)",
+                     (vid, text, heute().isoformat()))
+        db().commit()
+    return redirect(url_for("veranstaltung", vid=vid) + "#notizen")
+
+
+@app.route("/n/<int:nid>", methods=["GET", "POST"])
+def notiz(nid):
+    n = db().execute("SELECT * FROM notiz WHERE id = ?", (nid,)).fetchone() or abort(404)
+    if request.method == "POST":
+        text = request.form.get("text", "").strip()
+        if request.form.get("loeschen") or not text:
+            db().execute("DELETE FROM notiz WHERE id = ?", (nid,))
+        else:
+            db().execute("UPDATE notiz SET text = ? WHERE id = ?", (text, nid))
+        db().commit()
+        return redirect(url_for("veranstaltung", vid=n["veranstaltung_id"]) + "#notizen")
+    return render_template("notiz.html", n=n, v=veranstaltung_oder_404(n["veranstaltung_id"]))
+
+
 # ---------------------------------------------------------------- Vorlagen
 
 @app.route("/vorlagen", methods=["GET", "POST"])
@@ -697,6 +733,7 @@ li.erledigt form.haken button::after{content:"";position:absolute;left:.45rem;to
 li.erledigt a.text{color:var(--grau)}
 li.erledigt a.text .t{text-decoration:line-through}
 .notizpunkt{color:var(--grau);font-size:.8rem;margin-left:.3rem}
+.notiztext{white-space:pre-line;overflow-wrap:anywhere}
 details summary{cursor:pointer;color:var(--grau);padding:.2rem 0}
 .kopf{display:flex;gap:.8rem;align-items:baseline}
 .kopf h2{margin:0;flex:1}
@@ -771,7 +808,7 @@ document.addEventListener("submit", async e => {
   <ul class="liste">
   {% for v in offen %}
     <li><a class="text" href="{{ url_for('veranstaltung', vid=v.id) }}">{{ v.titel }}
-      <span class="klein {{ 'dringend' if v.datum and (v.bis or v.datum) < heute }}">{{ v|zeitraum if v.datum else 'noch kein Datum' }}{% if v.wiederholung %} · {{ v.wiederholung|wiederholung }}{% endif %}</span>
+      <span class="klein {{ 'dringend' if v.datum and (v.bis or v.datum) < heute }}">{{ v|zeitraum if v.datum else 'noch kein Datum' }}{% if v.wiederholung %} · {{ v.wiederholung|wiederholung }}{% endif %}{% if v.notizen %} · {{ v.notizen }} {{ 'Notiz' if v.notizen == 1 else 'Notizen' }}{% endif %}</span>
       {% if v.gesamt %}<div class="balken"><i style="width:{{ (100 * v.fertig / v.gesamt)|round|int }}%"></i></div>{% endif %}</a>
       {% if v.gesamt %}<span class="meta">{{ v.fertig }}/{{ v.gesamt }}</span>{% endif %}</li>
   {% endfor %}
@@ -861,6 +898,22 @@ document.getElementById("neu-von").addEventListener("change", e => {
     </select><button class="zweit">Übernehmen</button></div>
   </form>
   {% endif %}
+</div>
+
+<div class="karte" id="notizen">
+  <h2>Notizen</h2>
+  {% if notizen %}
+  <ul class="liste">
+  {% for n in notizen %}
+    <li><a class="text" href="{{ url_for('notiz', nid=n.id) }}"><span class="notiztext">{{ n.text }}</span>
+      <span class="klein">{{ n.angelegt|datum }}</span></a></li>
+  {% endfor %}
+  </ul>
+  {% endif %}
+  <form method="post" action="{{ url_for('notiz_dazu', vid=v.id) }}" style="margin-top:.6rem">
+    <textarea name="text" aria-label="Neue Notiz" placeholder="z. B. Geschenkidee, etwas, das sie erwähnt hat …" required style="min-height:4rem"></textarea>
+    <button class="zweit">Notiz speichern</button>
+  </form>
 </div>
 
 <div class="aktionen">
@@ -974,6 +1027,20 @@ document.getElementById("datum").addEventListener("change", e => {
 {% else %}{{ bearbeiten() }}{{ unterpunkte() }}{% endif %}
 <form method="post" data-frage="{{ 'Unterpunkt' if eltern else 'To-Do' }} „{{ p.titel }}“{{ ' mit allen Unterpunkten' if unter }} löschen?">
   <button class="warn" name="loeschen" value="1">{{ 'Unterpunkt' if eltern else 'To-Do' }} löschen</button>
+</form>
+{% endblock %}""",
+
+"notiz.html": """{% extends "base.html" %}
+{% block inhalt %}
+<h1><a href="{{ url_for('veranstaltung', vid=v.id) }}#notizen" style="color:inherit">‹ {{ v.titel }}</a></h1>
+<form class="karte" method="post">
+  <label for="text" style="margin-top:0">Notiz vom {{ n.angelegt|datum }}</label>
+  <textarea id="text" name="text" required>{{ n.text }}</textarea>
+  <button>Speichern</button>
+  <a class="knopf zweit" href="{{ url_for('veranstaltung', vid=v.id) }}#notizen">Abbrechen</a>
+</form>
+<form method="post" data-frage="Notiz löschen?">
+  <button class="warn" name="loeschen" value="1">Notiz löschen</button>
 </form>
 {% endblock %}""",
 
