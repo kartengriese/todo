@@ -129,9 +129,21 @@ CREATE TABLE IF NOT EXISTS sendung (
     nummer     TEXT,
     datum      TEXT NOT NULL,
     angekommen TEXT,
-    message_id TEXT
+    message_id TEXT,
+    status     TEXT,
+    status_zeit TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ix_sendung_mail ON sendung(message_id) WHERE message_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS sendung_mail (
+    id         INTEGER PRIMARY KEY,
+    sendung_id INTEGER NOT NULL REFERENCES sendung(id) ON DELETE CASCADE,
+    zeit       TEXT NOT NULL,
+    status     TEXT,
+    betreff    TEXT NOT NULL DEFAULT '',
+    message_id TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_sendung_mail_sendung ON sendung_mail(sendung_id);
+CREATE UNIQUE INDEX IF NOT EXISTS ix_sendung_mail_mid ON sendung_mail(message_id) WHERE message_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS absender_ignoriert (adresse TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS stand (schluessel TEXT PRIMARY KEY, wert TEXT);
 """
@@ -173,6 +185,8 @@ def einrichten(conn):
     for spalte, art in (("datum", "TEXT"), ("vorfrist1", "TEXT"), ("vorfrist2", "TEXT"),
                         ("wiederholung", "TEXT NOT NULL DEFAULT ''"), ("vorgaenger_id", "INTEGER"), ("bis", "TEXT")):
         spalte_ergaenzen(conn, "veranstaltung", spalte, art)
+    for spalte in ("status", "status_zeit"):
+        spalte_ergaenzen(conn, "sendung", spalte, "TEXT")
     conn.executescript(SCHEMA)
     if neu:  # nur beim allerersten Start: Beispiel-Vorlagen
         conn.executemany("INSERT INTO vorlage (name, punkte) VALUES (?, ?)", [
@@ -299,6 +313,12 @@ WOCHENTAGE = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]
 @app.template_filter("datum")
 def datum(iso):
     return date.fromisoformat(iso[:10]).strftime("%d.%m.%Y") if iso else ""
+
+
+@app.template_filter("kurzzeit")
+def kurzzeit(zeit):
+    """'2026-12-18 10:05' -> '18.12. 10:05'"""
+    return f"{zeit[8:10]}.{zeit[5:7]}. {zeit[11:16]}".strip() if zeit else ""
 
 
 @app.template_filter("tag")
@@ -720,11 +740,31 @@ def vorlage(vid):
 # ---------------------------------------------------------------- Sendungen aus den Mails
 
 # Betreff einer Versandmail
-VERSAND = re.compile(r"versand|versendet|verschickt|unterwegs|sendung|lieferung|zustell|paket|shipped|shipping|"
+VERSAND = re.compile(r"versand|versendet|verschickt|unterwegs|sendung|lieferung|zustell|zugestellt|paket|"
+                     r"abhol|packstation|shipped|shipping|"
                      r"dispatched|on (its|the) way|tracking|geliefert|delivered", re.I)
 # Betreff einer Zustellmail -> Sendung gilt als angekommen
 ZUGESTELLT = re.compile(r"^\W*(zugestellt|geliefert|delivered)\b|wurde\s+(erfolgreich\s+)?(zugestellt|geliefert)|"
                         r"ist\s+zugestellt|(has been|was) delivered|ist angekommen", re.I)
+# Status aus dem Betreff – der erste Treffer zählt
+STATUS = [
+    ("Problem", re.compile(r"nicht\s+(zu)?gestellt|nicht\s+zustellbar|zustellversuch|verz[öo]ger|versp[äa]t|"
+                           r"zurück\s+an\s+(den\s+)?absender|unable to deliver|delivery (attempt|exception)|delayed", re.I)),
+    ("Zugestellt", ZUGESTELLT),
+    ("Abholbereit", re.compile(r"packstation|postfiliale|filiale|paketshop|paket-?shop|abholbereit|zur abholung|"
+                               r"abholstation|parcel ?locker|ready for pick ?up", re.I)),
+    ("In Zustellung", re.compile(r"(kommt|kommen|wird|werden|zustellung|lieferung|liefern)\s+(\w+\s+){0,3}heute|"
+                                 r"heute\s+(\w+\s+){0,2}(zugestellt|geliefert|zustellung|bei dir|bei ihnen)|"
+                                 r"in zustellung|zustellfahrzeug|out for delivery|arriving today", re.I)),
+    ("Angekündigt", re.compile(r"kommt morgen|morgen\s+(\w+\s+){0,2}(zugestellt|geliefert)|voraussichtlich|angekündigt|"
+                               r"zeitfenster|lieferfenster|zustellzeit|arriving (tomorrow|soon)|bald da", re.I)),
+    ("Versendet", re.compile(r"versandt|versendet|verschickt|unterwegs|auf dem weg|versandbestätigung|shipped|"
+                             r"dispatched|on (its|the) way", re.I)),
+]
+
+
+def status_aus(betreff):
+    return next((name for name, muster in STATUS if muster.search(betreff)), None)
 # Text eines Knopfs, hinter dem die Sendungsverfolgung steckt (auch wenn der Shop den Link verpackt)
 KNOPF = re.compile(r"(sendung|paket|lieferung|bestellung|order|package|shipment|parcel)\w*\s+(jetzt\s+)?"
                    r"(verfolgen|tracken|track)|track\s+(your\s+|my\s+)?(order|package|shipment|parcel|delivery)|"
@@ -838,6 +878,7 @@ def sendung_aus_mail(msg):
     links = [(h, k) for h, k in links if h.lower().startswith(("http://", "https://"))]
     text = text or "".join(leser.text)
     versand = bool(VERSAND.search(betreff))
+    status = status_aus(betreff) if versand else None
 
     link = next((h for h, k in links if versand and KNOPF.search(k)), None)
     if not link:
@@ -846,37 +887,61 @@ def sendung_aus_mail(msg):
     if versand and not nummer:
         nummer, link_aus_text = nummer_aus_text(text)
         link = link or link_aus_text
-    if not link:
-        return None
+    if not link and status in (None, "Versendet"):
+        return None  # ohne Link zählt nur eine Statusmail (wird dann einer bekannten Sendung zugeordnet)
 
     name, adresse = email.utils.parseaddr(str(msg["from"] or ""))
     try:
-        datum_ = email.utils.parsedate_to_datetime(str(msg["date"])).astimezone(ZoneInfo("Europe/Berlin")).date()
+        zeit = email.utils.parsedate_to_datetime(str(msg["date"])).astimezone(ZoneInfo("Europe/Berlin"))
     except (TypeError, ValueError):
-        datum_ = heute()
+        zeit = datetime.now(ZoneInfo("Europe/Berlin"))
     return {"shop": name.strip(" \"'") or adresse.split("@")[-1] or "Unbekannt", "absender": adresse.lower(),
-            "betreff": betreff, "link": link, "nummer": nummer, "datum": datum_.isoformat(),
-            "message_id": str(msg["message-id"] or "").strip() or None,
-            "zugestellt": bool(ZUGESTELLT.search(betreff))}
+            "betreff": betreff, "link": link, "nummer": nummer, "datum": zeit.date().isoformat(),
+            "zeit": zeit.strftime("%Y-%m-%d %H:%M"), "status": status,
+            "message_id": str(msg["message-id"] or "").strip() or None}
+
+
+def sendung_finden(s):
+    """Bekannte Sendung zu einer Mail: gleiche Sendungsnummer oder gleicher Link. Sonst, bei Statusmails
+    (kommt heute, zugestellt …) ohne passende Nummer: die einzige offene Sendung vom selben Absender."""
+    alt = db().execute("SELECT * FROM sendung WHERE (nummer = ? AND nummer IS NOT NULL) OR (link = ? AND link IS NOT NULL)",
+                       (s["nummer"], s["link"])).fetchone()
+    if alt or s["status"] in (None, "Versendet") or not s["absender"]:
+        return alt
+    kandidaten = db().execute(
+        "SELECT * FROM sendung WHERE absender = ? AND angekommen IS NULL AND datum >= ? AND (? IS NULL OR nummer IS NULL)",
+        (s["absender"], (heute() - timedelta(days=60)).isoformat(), s["nummer"])).fetchall()
+    return kandidaten[0] if len(kandidaten) == 1 else None
 
 
 def sendung_speichern(s):
-    """Neue Sendung anlegen; schon bekannte (gleiche Nummer oder gleicher Link) nur ggf. als angekommen markieren.
+    """Mail einer bekannten Sendung zuordnen (Verlauf + Status) oder neue Sendung anlegen.
     Gibt True zurück, wenn eine neue Sendung dazugekommen ist."""
     if db().execute("SELECT 1 FROM absender_ignoriert WHERE adresse = ?", (s["absender"],)).fetchone():
         return False
-    alt = db().execute("SELECT id, angekommen FROM sendung WHERE (nummer = ? AND nummer IS NOT NULL) OR link = ?",
-                       (s["nummer"], s["link"])).fetchone()
+    alt = sendung_finden(s)
     if alt:
-        if s["zugestellt"] and not alt["angekommen"]:
-            db().execute("UPDATE sendung SET angekommen = ? WHERE id = ?", (s["datum"], alt["id"]))
-        return False
-    if s["zugestellt"]:
-        return False  # Zustellmail zu einer Sendung, die wir nicht kennen
-    cur = db().execute("INSERT OR IGNORE INTO sendung (shop, absender, betreff, link, nummer, datum, message_id)"
-                       " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                       (s["shop"], s["absender"], s["betreff"], s["link"], s["nummer"], s["datum"], s["message_id"]))
-    return cur.rowcount > 0
+        sid, neu = alt["id"], False
+        if s["nummer"] and not alt["nummer"]:
+            db().execute("UPDATE sendung SET nummer = ? WHERE id = ?", (s["nummer"], sid))
+        if s["status"] and alt["status"] != "Zugestellt" and s["zeit"] >= (alt["status_zeit"] or ""):
+            db().execute("UPDATE sendung SET status = ?, status_zeit = ? WHERE id = ?", (s["status"], s["zeit"], sid))
+        if s["status"] == "Zugestellt" and not alt["angekommen"]:
+            db().execute("UPDATE sendung SET angekommen = ? WHERE id = ?", (s["datum"], sid))
+    else:
+        if not s["link"] or s["status"] == "Zugestellt":
+            return False  # Statusmail zu einer Sendung, die wir nicht kennen
+        cur = db().execute(
+            "INSERT OR IGNORE INTO sendung (shop, absender, betreff, link, nummer, datum, message_id, status, status_zeit)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (s["shop"], s["absender"], s["betreff"], s["link"], s["nummer"], s["datum"], s["message_id"],
+             s["status"] or "Versendet", s["zeit"]))
+        if not cur.rowcount:
+            return False
+        sid, neu = cur.lastrowid, True
+    db().execute("INSERT OR IGNORE INTO sendung_mail (sendung_id, zeit, status, betreff, message_id) VALUES (?, ?, ?, ?, ?)",
+                 (sid, s["zeit"], s["status"], s["betreff"], s["message_id"]))
+    return neu
 
 
 def stand_lesen(schluessel):
@@ -989,7 +1054,8 @@ def sendung(sid):
                           link if link.lower().startswith(("http://", "https://")) else s["link"], sid))
         db().commit()
         return redirect(url_for("sendungen"))
-    return render_template("sendung.html", s=s)
+    mails = db().execute("SELECT * FROM sendung_mail WHERE sendung_id = ? ORDER BY zeit DESC, id DESC", (sid,)).fetchall()
+    return render_template("sendung.html", s=s, mails=mails)
 
 
 # ---------------------------------------------------------------- Vorlagen fürs HTML
@@ -1364,7 +1430,7 @@ document.getElementById("datum").addEventListener("change", e => {
     <li class="{{ 'erledigt' if s.angekommen }}">
       <form class="haken" method="post" action="{{ url_for('sendung_haken', sid=s.id) }}"><button aria-label="angekommen"></button></form>
       <a class="text" href="{{ s.link }}" target="_blank" rel="noopener noreferrer"><span class="t">{{ s.shop }}</span>
-        {% if s.betreff %}<span class="klein">{{ s.betreff }}</span>{% endif %}</a>
+        <span class="klein">{% if s.status %}<span class="{{ 'dringend' if s.status == 'Problem' }}" style="font-weight:600">{{ s.status }}</span>{% if s.status_zeit %} {{ s.status_zeit|kurzzeit }}{% endif %}{% if s.betreff %} · {% endif %}{% endif %}{{ s.betreff }}</span></a>
       <a class="meta" href="{{ url_for('sendung', sid=s.id) }}" style="text-decoration:none">{{ s.datum|datum }} ›</a>
     </li>
   {% endfor %}
@@ -1409,6 +1475,17 @@ document.getElementById("datum").addEventListener("change", e => {
   <button>Speichern</button>
   <a class="knopf zweit" href="{{ s.link }}" target="_blank" rel="noopener noreferrer">Sendungsverfolgung öffnen</a>
 </form>
+{% if mails %}
+<div class="karte">
+  <h2 style="margin-top:0">Verlauf</h2>
+  <ul class="liste">
+  {% for m in mails %}
+    <li><span class="text"><span class="t">{{ m.status or 'Mail' }}</span><span class="klein">{{ m.betreff }}</span></span>
+      <span class="meta">{{ m.zeit|kurzzeit }}</span></li>
+  {% endfor %}
+  </ul>
+</div>
+{% endif %}
 <div class="aktionen">
   <form method="post" data-frage="Sendung löschen?"><button class="warn" name="loeschen" value="1">Löschen</button></form>
   {% if s.absender %}
