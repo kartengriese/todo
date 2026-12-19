@@ -17,7 +17,7 @@ Umgebungsvariablen:
   MAIL_USER      Postfach für die Sendungen, z. B. name@domain.de (ohne = kein Mailabruf)
   MAIL_PASSWORT  Passwort des Postfachs
   MAIL_SERVER    IMAP-Server (Standard: imap.goneo.de, Port 993)
-  MAIL_TAGE      wie weit beim ersten Abruf zurückgeschaut wird (Standard: 30 Tage)
+  MAIL_AB        ab welchem Tag Mails berücksichtigt werden (Standard: 2026-12-10)
 """
 import email
 import email.policy
@@ -56,7 +56,7 @@ DB = os.environ.get("TODO_DB", os.path.join(os.path.dirname(os.path.abspath(__fi
 MAIL_USER = os.environ.get("MAIL_USER", "").strip()
 MAIL_PASSWORT = os.environ.get("MAIL_PASSWORT", "")
 MAIL_SERVER = os.environ.get("MAIL_SERVER", "imap.goneo.de").strip()
-MAIL_TAGE = int(os.environ.get("MAIL_TAGE", "30") or 30)
+MAIL_AB = date.fromisoformat(os.environ.get("MAIL_AB", "").strip() or "2026-12-10")
 
 
 def _version():
@@ -917,6 +917,8 @@ def sendung_finden(s):
 def sendung_speichern(s):
     """Mail einer bekannten Sendung zuordnen (Verlauf + Status) oder neue Sendung anlegen.
     Gibt True zurück, wenn eine neue Sendung dazugekommen ist."""
+    if s["datum"] < MAIL_AB.isoformat():
+        return False
     if db().execute("SELECT 1 FROM absender_ignoriert WHERE adresse = ?", (s["absender"],)).fetchone():
         return False
     alt = sendung_finden(s)
@@ -966,13 +968,15 @@ def mails_abrufen():
     try:
         with imaplib.IMAP4_SSL(MAIL_SERVER, 993, timeout=30) as imap:
             imap.login(MAIL_USER, MAIL_PASSWORT)
+            # Sendungen aus Mails vor MAIL_AB (z. B. vom ersten Abruf mit altem Zeitraum) weg
+            db().execute("DELETE FROM sendung WHERE message_id IS NOT NULL AND datum < ?", (MAIL_AB.isoformat(),))
             imap.select("INBOX", readonly=True)
             gueltig = (imap.response("UIDVALIDITY")[1][0] or b"").decode()
             letzte = int(stand_lesen("mail_uid") or 0) if stand_lesen("mail_uidvalidity") == gueltig else 0
             if letzte:
                 _, daten = imap.uid("SEARCH", None, f"UID {letzte + 1}:*")
-            else:  # erster Abruf: die letzten Wochen
-                d = heute() - timedelta(days=MAIL_TAGE)
+            else:  # erster Abruf: alles ab MAIL_AB
+                d = MAIL_AB
                 _, daten = imap.uid("SEARCH", None, f"SINCE {d.day:02d}-{MONATE_EN[d.month - 1]}-{d.year}")
             uids = sorted(int(u) for u in (daten[0] or b"").split() if int(u) > letzte)
             for uid in uids:

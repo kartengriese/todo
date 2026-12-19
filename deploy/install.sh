@@ -291,7 +291,7 @@ if curl -fsS -o /dev/null "http://127.0.0.1:$PORT/login"; then
     fi
     if [ -n "$MAILUSER" ]; then
         echo
-        echo "Sendungen: Postfach $MAILUSER wird abgerufen (beim ersten Mal die letzten 30 Tage) …"
+        echo "Sendungen: Postfach $MAILUSER wird abgerufen (beim ersten Mal alles ab 10.12.2026) …"
         if systemd-run --wait --quiet --pipe -p User=todo -p Group=todo -p EnvironmentFile="$ENVFILE" \
                 -p WorkingDirectory="$APPDIR" "$APPDIR/venv/bin/python" todo.py mails; then
             echo "Klappt – danach automatisch stündlich."
