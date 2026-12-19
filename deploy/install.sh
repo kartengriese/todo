@@ -10,6 +10,7 @@
 #   bash /root/todo/deploy/install.sh todo.kartengriese.de
 # Erneut ausführen:   bash /opt/todo/deploy/install.sh   (Domain wird aus /etc/todo.env gelesen)
 # Passwort ändern:    bash /opt/todo/deploy/install.sh --passwort
+# Postfach für die Sendungen einrichten/ändern:   bash /opt/todo/deploy/install.sh --mail
 #
 # Danach holt sich der Server neue Versionen von GitHub automatisch (alle 5 Minuten).
 # Daten, Passwort und Zertifikat bleiben bei jedem Lauf erhalten.
@@ -28,6 +29,29 @@ passwort_abfragen() {
         echo "Passwörter stimmen nicht überein, nochmal." >&2
     done
 }
+
+mail_abfragen() {
+    # schreibt MAIL_USER und MAIL_PASSWORT in die Einstellungen; leere Adresse = kein Mailabruf
+    local user pw rest
+    read -rp "Postfach für die Sendungen (volle Mailadresse, leer = keins): " user </dev/tty
+    pw=""
+    if [ -n "$user" ]; then
+        while true; do
+            read -rsp "Passwort des Postfachs: " pw </dev/tty; echo >&2
+            case "$pw" in *"'"*) echo "Bitte ein Passwort ohne ' verwenden." >&2 ;; "") ;; *) break ;; esac
+        done
+    fi
+    rest="$(grep -v -E '^MAIL_(USER|PASSWORT)=' "$ENVFILE" || true)"
+    printf '%s\nMAIL_USER=%s\nMAIL_PASSWORT='"'"'%s'"'"'\n' "$rest" "$user" "$pw" > "$ENVFILE"
+}
+
+if [ "${1:-}" = "--mail" ]; then
+    [ "$(id -u)" -eq 0 ] || { echo "Bitte als root bzw. mit sudo ausführen."; exit 1; }
+    [ -f "$ENVFILE" ] || { echo "$ENVFILE fehlt – erst installieren."; exit 1; }
+    mail_abfragen
+    shift
+    set -- ""   # danach normal weiter (legt den Timer an und ruft einmal ab)
+fi
 
 if [ "${1:-}" = "--passwort" ]; then
     [ "$(id -u)" -eq 0 ] || { echo "Bitte als root bzw. mit sudo ausführen."; exit 1; }
@@ -102,8 +126,11 @@ ENV
 fi
 # eigenes ntfy-Thema für die Erinnerungen (zufälliger Name = nur für dich)
 grep -q '^NTFY_THEMA=' "$ENVFILE" || echo "NTFY_THEMA=todo-$(python3 -c 'import secrets; print(secrets.token_hex(12))')" >> "$ENVFILE"
+# Postfach für den Reiter „Sendungen“ (wird nur einmal gefragt)
+grep -q '^MAIL_USER=' "$ENVFILE" || mail_abfragen
 PORT="$(grep '^PORT=' "$ENVFILE" | cut -d= -f2)"
 THEMA="$(grep '^NTFY_THEMA=' "$ENVFILE" | cut -d= -f2)"
+MAILUSER="$(grep '^MAIL_USER=' "$ENVFILE" | cut -d= -f2)"
 
 echo "== Dienst (Port $PORT)"
 cat > /etc/systemd/system/todo.service <<UNIT
@@ -169,10 +196,41 @@ Persistent=true
 WantedBy=timers.target
 UNIT
 
+echo "== Sendungen aus den Mails (alle 10 Minuten)"
+cat > /etc/systemd/system/todo-mails.service <<UNIT
+[Unit]
+Description=To-Do: Tracking-Links aus neuen Mails holen
+
+[Service]
+Type=oneshot
+User=todo
+Group=todo
+WorkingDirectory=$APPDIR
+EnvironmentFile=$ENVFILE
+ExecStart=$APPDIR/venv/bin/python todo.py mails
+UNIT
+cat > /etc/systemd/system/todo-mails.timer <<UNIT
+[Unit]
+Description=To-Do: alle 10 Minuten Mails nach Sendungen durchsehen
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=10min
+
+[Install]
+WantedBy=timers.target
+UNIT
+
 systemctl daemon-reload
 systemctl enable -q todo todo-update.timer todo-erinnern.timer
 systemctl restart todo
 systemctl start todo-update.timer todo-erinnern.timer
+if [ -n "$MAILUSER" ]; then
+    systemctl enable -q todo-mails.timer
+    systemctl start todo-mails.timer
+else
+    systemctl disable -q --now todo-mails.timer 2>/dev/null || true
+fi
 
 echo "== Tägliches Backup nach $BACKUPDIR (14 Tage)"
 cat > /etc/cron.daily/todo-backup <<'CRON'
@@ -230,6 +288,16 @@ if curl -fsS -o /dev/null "http://127.0.0.1:$PORT/login"; then
         echo "Eine Testnachricht ist unterwegs."
     else
         echo "!! Testnachricht ging nicht raus (ntfy nicht erreichbar?)."
+    fi
+    if [ -n "$MAILUSER" ]; then
+        echo
+        echo "Sendungen: Postfach $MAILUSER wird abgerufen (beim ersten Mal die letzten 30 Tage) …"
+        if systemd-run --wait --quiet --pipe -p User=todo -p Group=todo -p EnvironmentFile="$ENVFILE" \
+                -p WorkingDirectory="$APPDIR" "$APPDIR/venv/bin/python" todo.py mails; then
+            echo "Klappt – danach automatisch alle 10 Minuten."
+        else
+            echo "!! Mailabruf ging nicht (Passwort falsch?). Neu eingeben mit:  bash $APPDIR/deploy/install.sh --mail"
+        fi
     fi
 else
     echo "!! Die App antwortet nicht. Log ansehen mit:  journalctl -u todo -n 50"

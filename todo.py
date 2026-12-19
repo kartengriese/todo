@@ -5,6 +5,7 @@ Starten:       python todo.py            (lokal, Port 5070)
 Server:        gunicorn -w 2 -b 127.0.0.1:5070 todo:app
 Erinnerungen:  python todo.py erinnern    (täglich per Timer; schickt Vorfristen und Termine per ntfy)
 Testnachricht: python todo.py testpush
+Sendungen:     python todo.py mails      (per Timer alle 10 Minuten; holt Tracking-Links aus neuen Mails)
 
 Umgebungsvariablen:
   TODO_PASSWORT  Passwort für den Login (Standard: todo)
@@ -13,8 +14,16 @@ Umgebungsvariablen:
   BASE_URL       Adresse der App, z. B. https://todo.kartengriese.de (für den Link in der Nachricht)
   NTFY_THEMA     ntfy-Thema für die Erinnerungen (ohne Thema keine Nachrichten)
   NTFY_SERVER    ntfy-Server (Standard: https://ntfy.sh)
+  MAIL_USER      Postfach für die Sendungen, z. B. name@domain.de (ohne = kein Mailabruf)
+  MAIL_PASSWORT  Passwort des Postfachs
+  MAIL_SERVER    IMAP-Server (Standard: imap.goneo.de, Port 993)
+  MAIL_TAGE      wie weit beim ersten Abruf zurückgeschaut wird (Standard: 30 Tage)
 """
+import email
+import email.policy
+import email.utils
 import hmac
+import imaplib
 import json
 import math
 import os
@@ -25,6 +34,8 @@ import sys
 import time
 import urllib.request
 from datetime import date, datetime, timedelta
+from html.parser import HTMLParser
+from urllib.parse import parse_qsl, unquote, urlsplit
 from zoneinfo import ZoneInfo
 
 from flask import Flask, abort, g, redirect, render_template, request, session, url_for
@@ -42,6 +53,10 @@ BASE_URL = os.environ.get("BASE_URL", "").rstrip("/")
 NTFY_THEMA = os.environ.get("NTFY_THEMA", "").strip()
 NTFY_SERVER = os.environ.get("NTFY_SERVER", "https://ntfy.sh").rstrip("/")
 DB = os.environ.get("TODO_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "todo.db"))
+MAIL_USER = os.environ.get("MAIL_USER", "").strip()
+MAIL_PASSWORT = os.environ.get("MAIL_PASSWORT", "")
+MAIL_SERVER = os.environ.get("MAIL_SERVER", "imap.goneo.de").strip()
+MAIL_TAGE = int(os.environ.get("MAIL_TAGE", "30") or 30)
 
 
 def _version():
@@ -105,6 +120,20 @@ CREATE TABLE IF NOT EXISTS notiz (
     angelegt         TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_notiz ON notiz(veranstaltung_id);
+CREATE TABLE IF NOT EXISTS sendung (
+    id         INTEGER PRIMARY KEY,
+    shop       TEXT NOT NULL,
+    absender   TEXT NOT NULL DEFAULT '',
+    betreff    TEXT NOT NULL DEFAULT '',
+    link       TEXT NOT NULL,
+    nummer     TEXT,
+    datum      TEXT NOT NULL,
+    angekommen TEXT,
+    message_id TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ix_sendung_mail ON sendung(message_id) WHERE message_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS absender_ignoriert (adresse TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS stand (schluessel TEXT PRIMARY KEY, wert TEXT);
 """
 
 
@@ -688,6 +717,281 @@ def vorlage(vid):
     return render_template("vorlage.html", v=v)
 
 
+# ---------------------------------------------------------------- Sendungen aus den Mails
+
+# Betreff einer Versandmail
+VERSAND = re.compile(r"versand|versendet|verschickt|unterwegs|sendung|lieferung|zustell|paket|shipped|shipping|"
+                     r"dispatched|on (its|the) way|tracking|geliefert|delivered", re.I)
+# Betreff einer Zustellmail -> Sendung gilt als angekommen
+ZUGESTELLT = re.compile(r"^\W*(zugestellt|geliefert|delivered)\b|wurde\s+(erfolgreich\s+)?(zugestellt|geliefert)|"
+                        r"ist\s+zugestellt|(has been|was) delivered|ist angekommen", re.I)
+# Text eines Knopfs, hinter dem die Sendungsverfolgung steckt (auch wenn der Shop den Link verpackt)
+KNOPF = re.compile(r"(sendung|paket|lieferung|bestellung|order|package|shipment|parcel)\w*\s+(jetzt\s+)?"
+                   r"(verfolgen|tracken|track)|track\s+(your\s+|my\s+)?(order|package|shipment|parcel|delivery)|"
+                   r"sendungsverfolgung|sendungsstatus|lieferstatus|tracking[- ]?(link|nummer|number)", re.I)
+# Links der Versanddienstleister (nur mit Sendungsnummer im Link)
+DIENSTLEISTER = re.compile(r"dhl\.(de|com)|deutschepost\.de|dpd\.(de|com)|myhermes\.de|hermesworld|hermes-europe|"
+                           r"gls-pakete\.de|gls-group\.(eu|com)|ups\.com|fedex\.com|tnt\.com|postnl|track\.amazon|"
+                           r"amazon\.\w+/.*(progress-tracker|ship-?track)|parcellab|17track|parcelsapp|aftership|"
+                           r"sendungsverfolgung", re.I)
+URL = re.compile(r"https?://[^\s<>\"')\]]+")
+# Sendungsnummern im Text
+NUMMER_UPS = re.compile(r"\b1Z[0-9A-Z]{16}\b")
+NUMMER_DHL = re.compile(r"\b(00340\d{16}|JJD\d{12,24})\b")
+NUMMER_MIT_WORT = re.compile(r"(?:sendungs|tracking|paket|verfolgungs)[- ]?(?:nummer|nr\.?|number|id)\s*:?\s*"
+                             r"([A-Z0-9]{8,35})\b", re.I)
+VERFOLGEN = {  # Dienstleister -> Link zur Sendungsverfolgung
+    "dhl": "https://www.dhl.de/de/privatkunden/pakete-empfangen/verfolgen.html?piececode={}",
+    "dpd": "https://tracking.dpd.de/status/de_DE/parcel/{}",
+    "hermes": "https://www.myhermes.de/empfangen/sendungsverfolgung/sendungsinformation#{}",
+    "gls": "https://gls-group.com/DE/de/paketverfolgung?match={}",
+    "ups": "https://www.ups.com/track?loc=de_DE&tracknum={}",
+}
+VERFOLGEN_SONST = "https://t.17track.net/de#nums={}"
+
+
+class MailHtml(HTMLParser):
+    """Sammelt aus dem HTML einer Mail die Links (mit Knopftext) und den reinen Text."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.links, self.text, self._href, self._knopf, self._weg = [], [], None, [], 0
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag in ("style", "script", "head"):
+            self._weg += 1
+        elif tag == "a":
+            self._href, self._knopf = a.get("href") or "", []
+        elif tag == "img" and self._href is not None:
+            self._knopf.append(" " + (a.get("alt") or ""))
+        elif tag in ("br", "p", "div", "tr", "td", "li"):
+            self.text.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in ("style", "script", "head"):
+            self._weg = max(self._weg - 1, 0)
+        elif tag == "a" and self._href is not None:
+            self.links.append((self._href.strip(), " ".join("".join(self._knopf).split())))
+            self._href = None
+
+    def handle_data(self, data):
+        if self._weg:
+            return
+        self.text.append(data)
+        if self._href is not None:
+            self._knopf.append(data)
+
+
+def nummer_aus_link(link):
+    """Sendungsnummer aus einem Tracking-Link: Wert bzw. Pfadteil aus 10–35 Zeichen mit mindestens 6 Ziffern."""
+    teile = urlsplit(link)
+    kandidaten = [w for _, w in parse_qsl(teile.query)] + unquote(teile.path).split("/") + [unquote(teile.fragment)]
+    for k in kandidaten:
+        for wert in re.split(r"[,;=\s#]", k):
+            if re.fullmatch(r"[A-Za-z0-9]{10,35}", wert) and sum(c.isdigit() for c in wert) >= 6:
+                return wert.upper()
+    return None
+
+
+def nummer_aus_text(text):
+    """(Nummer, Link) aus dem Mailtext, oder (None, None)."""
+    if m := NUMMER_UPS.search(text):
+        return m[0], VERFOLGEN["ups"].format(m[0])
+    if m := NUMMER_DHL.search(text):
+        return m[0], VERFOLGEN["dhl"].format(m[0])
+    for m in NUMMER_MIT_WORT.finditer(text):
+        nummer = m[1].upper()
+        if sum(c.isdigit() for c in nummer) < 6:
+            continue
+        klein = text.lower()
+        dienst = next((d for d in VERFOLGEN if re.search(rf"\b{d}\b", klein)), None)
+        return nummer, (VERFOLGEN[dienst] if dienst else VERFOLGEN_SONST).format(nummer)
+    return None, None
+
+
+def mailteile(msg):
+    """(HTML, Text) einer Mail, ohne Anhänge."""
+    html, text = [], []
+    for teil in msg.walk():
+        if teil.is_multipart() or teil.is_attachment():
+            continue
+        art = teil.get_content_type()
+        if art not in ("text/html", "text/plain"):
+            continue
+        try:
+            inhalt = teil.get_content()
+        except (LookupError, ValueError):  # unbekannter Zeichensatz
+            inhalt = (teil.get_payload(decode=True) or b"").decode("utf-8", "replace")
+        (html if art == "text/html" else text).append(inhalt)
+    return "\n".join(html), "\n".join(text)
+
+
+def sendung_aus_mail(msg):
+    """Versandmail -> dict mit Shop, Link, Nummer …; alle anderen Mails -> None."""
+    betreff = " ".join(str(msg["subject"] or "").split())
+    html, text = mailteile(msg)
+    leser = MailHtml()
+    if html:
+        leser.feed(html)
+    links = leser.links + [(u, "") for u in URL.findall(text)]
+    links = [(h, k) for h, k in links if h.lower().startswith(("http://", "https://"))]
+    text = text or "".join(leser.text)
+    versand = bool(VERSAND.search(betreff))
+
+    link = next((h for h, k in links if versand and KNOPF.search(k)), None)
+    if not link:
+        link = next((h for h, _ in links if DIENSTLEISTER.search(h) and nummer_aus_link(h)), None)
+    nummer = nummer_aus_link(link) if link else None
+    if versand and not nummer:
+        nummer, link_aus_text = nummer_aus_text(text)
+        link = link or link_aus_text
+    if not link:
+        return None
+
+    name, adresse = email.utils.parseaddr(str(msg["from"] or ""))
+    try:
+        datum_ = email.utils.parsedate_to_datetime(str(msg["date"])).astimezone(ZoneInfo("Europe/Berlin")).date()
+    except (TypeError, ValueError):
+        datum_ = heute()
+    return {"shop": name.strip(" \"'") or adresse.split("@")[-1] or "Unbekannt", "absender": adresse.lower(),
+            "betreff": betreff, "link": link, "nummer": nummer, "datum": datum_.isoformat(),
+            "message_id": str(msg["message-id"] or "").strip() or None,
+            "zugestellt": bool(ZUGESTELLT.search(betreff))}
+
+
+def sendung_speichern(s):
+    """Neue Sendung anlegen; schon bekannte (gleiche Nummer oder gleicher Link) nur ggf. als angekommen markieren.
+    Gibt True zurück, wenn eine neue Sendung dazugekommen ist."""
+    if db().execute("SELECT 1 FROM absender_ignoriert WHERE adresse = ?", (s["absender"],)).fetchone():
+        return False
+    alt = db().execute("SELECT id, angekommen FROM sendung WHERE (nummer = ? AND nummer IS NOT NULL) OR link = ?",
+                       (s["nummer"], s["link"])).fetchone()
+    if alt:
+        if s["zugestellt"] and not alt["angekommen"]:
+            db().execute("UPDATE sendung SET angekommen = ? WHERE id = ?", (s["datum"], alt["id"]))
+        return False
+    if s["zugestellt"]:
+        return False  # Zustellmail zu einer Sendung, die wir nicht kennen
+    cur = db().execute("INSERT OR IGNORE INTO sendung (shop, absender, betreff, link, nummer, datum, message_id)"
+                       " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                       (s["shop"], s["absender"], s["betreff"], s["link"], s["nummer"], s["datum"], s["message_id"]))
+    return cur.rowcount > 0
+
+
+def stand_lesen(schluessel):
+    r = db().execute("SELECT wert FROM stand WHERE schluessel = ?", (schluessel,)).fetchone()
+    return r["wert"] if r else None
+
+
+def stand_setzen(schluessel, wert):
+    db().execute("INSERT INTO stand (schluessel, wert) VALUES (?, ?) ON CONFLICT(schluessel) DO UPDATE SET wert = excluded.wert",
+                 (schluessel, wert))
+
+
+MONATE_EN = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+
+def mails_abrufen():
+    """Liest neue Mails im Posteingang (nur lesen, nichts wird als gelesen markiert) und speichert Sendungen.
+    Gibt die Zahl neuer Sendungen zurück; Fehler landen in stand.mail_fehler."""
+    if not MAIL_USER or not MAIL_PASSWORT:
+        raise RuntimeError("MAIL_USER/MAIL_PASSWORT fehlen")
+    neu = 0
+    try:
+        with imaplib.IMAP4_SSL(MAIL_SERVER, 993, timeout=30) as imap:
+            imap.login(MAIL_USER, MAIL_PASSWORT)
+            imap.select("INBOX", readonly=True)
+            gueltig = (imap.response("UIDVALIDITY")[1][0] or b"").decode()
+            letzte = int(stand_lesen("mail_uid") or 0) if stand_lesen("mail_uidvalidity") == gueltig else 0
+            if letzte:
+                _, daten = imap.uid("SEARCH", None, f"UID {letzte + 1}:*")
+            else:  # erster Abruf: die letzten Wochen
+                d = heute() - timedelta(days=MAIL_TAGE)
+                _, daten = imap.uid("SEARCH", None, f"SINCE {d.day:02d}-{MONATE_EN[d.month - 1]}-{d.year}")
+            uids = sorted(int(u) for u in (daten[0] or b"").split() if int(u) > letzte)
+            for uid in uids:
+                _, teile = imap.uid("FETCH", str(uid), "(BODY.PEEK[])")
+                roh = next((t[1] for t in teile if isinstance(t, tuple)), None)
+                if roh:
+                    try:
+                        s = sendung_aus_mail(email.message_from_bytes(roh, policy=email.policy.default))
+                        neu += bool(s and sendung_speichern(s))
+                    except Exception as fehler:  # eine kaputte Mail soll den Rest nicht aufhalten
+                        print(f"Mail {uid} übersprungen: {fehler}")
+                stand_setzen("mail_uid", str(uid))
+                db().commit()
+            stand_setzen("mail_uidvalidity", gueltig)
+        stand_setzen("mail_fehler", "")
+    except (imaplib.IMAP4.error, OSError) as fehler:
+        stand_setzen("mail_fehler", str(fehler) or fehler.__class__.__name__)
+        raise
+    finally:
+        stand_setzen("mail_abruf", datetime.now(ZoneInfo("Europe/Berlin")).strftime("%d.%m.%Y %H:%M"))
+        db().commit()
+    return neu
+
+
+def sendung_oder_404(sid):
+    return db().execute("SELECT * FROM sendung WHERE id = ?", (sid,)).fetchone() or abort(404)
+
+
+@app.route("/sendungen", methods=["GET", "POST"])
+def sendungen():
+    if request.method == "POST":  # von Hand eintragen
+        link = request.form.get("link", "").strip()
+        if link.lower().startswith(("http://", "https://")):
+            db().execute("INSERT INTO sendung (shop, link, nummer, datum) VALUES (?, ?, ?, ?)",
+                         (request.form.get("shop", "").strip() or urlsplit(link).hostname or "Sendung", link,
+                          nummer_aus_link(link), heute().isoformat()))
+            db().commit()
+        return redirect(url_for("sendungen"))
+    offen = db().execute("SELECT * FROM sendung WHERE angekommen IS NULL ORDER BY datum DESC, id DESC").fetchall()
+    da = db().execute("SELECT * FROM sendung WHERE angekommen IS NOT NULL ORDER BY angekommen DESC, id DESC LIMIT 50").fetchall()
+    return render_template("sendungen.html", offen=offen, da=da, eingerichtet=bool(MAIL_USER and MAIL_PASSWORT),
+                           abruf=stand_lesen("mail_abruf"), fehler=stand_lesen("mail_fehler"),
+                           meldung=request.args.get("meldung"))
+
+
+@app.route("/sendungen/abrufen", methods=["POST"])
+def sendungen_abrufen():
+    try:
+        neu = mails_abrufen()
+        meldung = f"{neu} neue Sendung{'en' if neu != 1 else ''}."
+    except Exception as fehler:
+        meldung = f"Abruf fehlgeschlagen: {fehler}"
+    return redirect(url_for("sendungen", meldung=meldung))
+
+
+@app.route("/s/<int:sid>/haken", methods=["POST"])
+def sendung_haken(sid):
+    s = sendung_oder_404(sid)
+    db().execute("UPDATE sendung SET angekommen = ? WHERE id = ?", (None if s["angekommen"] else heute().isoformat(), sid))
+    db().commit()
+    if request.headers.get("X-Leise"):
+        return "", 204
+    return redirect(url_for("sendungen"))
+
+
+@app.route("/s/<int:sid>", methods=["GET", "POST"])
+def sendung(sid):
+    s = sendung_oder_404(sid)
+    if request.method == "POST":
+        if request.form.get("loeschen"):
+            db().execute("DELETE FROM sendung WHERE id = ?", (sid,))
+        elif request.form.get("ignorieren") and s["absender"]:
+            db().execute("INSERT OR IGNORE INTO absender_ignoriert (adresse) VALUES (?)", (s["absender"],))
+            db().execute("DELETE FROM sendung WHERE absender = ?", (s["absender"],))
+        else:
+            link = request.form.get("link", "").strip()
+            db().execute("UPDATE sendung SET shop = ?, link = ? WHERE id = ?",
+                         (request.form.get("shop", "").strip() or s["shop"],
+                          link if link.lower().startswith(("http://", "https://")) else s["link"], sid))
+        db().commit()
+        return redirect(url_for("sendungen"))
+    return render_template("sendung.html", s=s)
+
+
 # ---------------------------------------------------------------- Vorlagen fürs HTML
 
 TEMPLATES = {
@@ -753,7 +1057,7 @@ p{margin:.3rem 0}
 </style>
 </head><body>
 {% block header %}<header><strong>To-Do</strong>
-<a href="{{ url_for('index') }}">Übersicht</a><a href="{{ url_for('vorlagen') }}">Vorlagen</a></header>{% endblock %}
+<a href="{{ url_for('index') }}">Übersicht</a><a href="{{ url_for('sendungen') }}">Sendungen</a><a href="{{ url_for('vorlagen') }}">Vorlagen</a></header>{% endblock %}
 <main>{% block inhalt %}{% endblock %}
 <p class="version">{{ version }}</p></main>
 <script>
@@ -1044,6 +1348,76 @@ document.getElementById("datum").addEventListener("change", e => {
 </form>
 {% endblock %}""",
 
+"sendungen.html": """{% extends "base.html" %}
+{% block titel %}Sendungen{% endblock %}
+{% block inhalt %}
+<div class="karte">
+  <div class="kopf"><h2>Unterwegs</h2>
+    {% if eingerichtet %}<form method="post" action="{{ url_for('sendungen_abrufen') }}" style="margin:0">
+      <button class="zweit" style="margin:0;width:auto;padding:.3rem .8rem;font-size:.9rem">Mails abrufen</button></form>{% endif %}</div>
+  {% if meldung %}<p class="meta">{{ meldung }}</p>{% endif %}
+  {% if not eingerichtet %}<p class="dringend">Mailabruf noch nicht eingerichtet – auf dem Server <code>bash /opt/todo/deploy/install.sh --mail</code> ausführen.</p>
+  {% elif fehler %}<p class="dringend">Letzter Abruf fehlgeschlagen: {{ fehler }}</p>{% endif %}
+  {% if offen %}
+  <ul class="liste" style="margin-top:.4rem">
+  {% for s in offen %}
+    <li class="{{ 'erledigt' if s.angekommen }}">
+      <form class="haken" method="post" action="{{ url_for('sendung_haken', sid=s.id) }}"><button aria-label="angekommen"></button></form>
+      <a class="text" href="{{ s.link }}" target="_blank" rel="noopener noreferrer"><span class="t">{{ s.shop }}</span>
+        {% if s.betreff %}<span class="klein">{{ s.betreff }}</span>{% endif %}</a>
+      <a class="meta" href="{{ url_for('sendung', sid=s.id) }}" style="text-decoration:none">{{ s.datum|datum }} ›</a>
+    </li>
+  {% endfor %}
+  </ul>
+  {% else %}<p class="leer">Gerade nichts unterwegs.</p>{% endif %}
+  {% if abruf %}<p class="klein" style="margin-top:.6rem">Antippen öffnet die Sendungsverfolgung, Haken = angekommen. Zuletzt abgerufen: {{ abruf }}</p>{% endif %}
+</div>
+
+<form class="karte" method="post">
+  <label for="link" style="margin-top:0">Sendung von Hand eintragen</label>
+  <input id="link" name="link" type="url" placeholder="Tracking-Link" required>
+  <div class="zeile" style="margin-top:.5rem"><input name="shop" placeholder="Shop / was ist es?" aria-label="Shop"><button>+</button></div>
+</form>
+
+{% if da %}
+<details class="karte">
+  <summary>Angekommen ({{ da|length }})</summary>
+  <ul class="liste">
+  {% for s in da %}
+    <li class="erledigt">
+      <form class="haken" method="post" action="{{ url_for('sendung_haken', sid=s.id) }}"><button aria-label="doch nicht angekommen"></button></form>
+      <a class="text" href="{{ s.link }}" target="_blank" rel="noopener noreferrer"><span class="t">{{ s.shop }}</span>
+        {% if s.betreff %}<span class="klein">{{ s.betreff }}</span>{% endif %}</a>
+      <a class="meta" href="{{ url_for('sendung', sid=s.id) }}" style="text-decoration:none">{{ s.angekommen|datum }} ›</a>
+    </li>
+  {% endfor %}
+  </ul>
+</details>
+{% endif %}
+{% endblock %}""",
+
+"sendung.html": """{% extends "base.html" %}
+{% block inhalt %}
+<h1><a href="{{ url_for('sendungen') }}" style="color:inherit">‹ Sendungen</a></h1>
+<form class="karte" method="post">
+  <label for="shop" style="margin-top:0">Shop / Bezeichnung</label>
+  <input id="shop" name="shop" value="{{ s.shop }}" required>
+  <label for="link">Tracking-Link</label>
+  <input id="link" name="link" type="url" value="{{ s.link }}" required>
+  {% if s.betreff %}<p class="klein" style="margin-top:.6rem">Mail vom {{ s.datum|datum }}: {{ s.betreff }}{% if s.absender %} ({{ s.absender }}){% endif %}</p>{% endif %}
+  {% if s.nummer %}<p class="klein">Sendungsnummer: {{ s.nummer }}</p>{% endif %}
+  <button>Speichern</button>
+  <a class="knopf zweit" href="{{ s.link }}" target="_blank" rel="noopener noreferrer">Sendungsverfolgung öffnen</a>
+</form>
+<div class="aktionen">
+  <form method="post" data-frage="Sendung löschen?"><button class="warn" name="loeschen" value="1">Löschen</button></form>
+  {% if s.absender %}
+  <form method="post" data-frage="Mails von {{ s.absender }} künftig ignorieren und alle Sendungen davon löschen?">
+    <button class="warn" name="ignorieren" value="1">Absender ignorieren</button></form>
+  {% endif %}
+</div>
+{% endblock %}""",
+
 "vorlagen.html": """{% extends "base.html" %}
 {% block inhalt %}
 <div class="karte">
@@ -1147,6 +1521,9 @@ if __name__ == "__main__":
         with app.app_context():
             print(f"{reihen_fortsetzen()} Folgetermin(e) angelegt.")
             erinnern()
+    elif befehl == "mails":
+        with app.app_context():
+            print(f"{mails_abrufen()} neue Sendung(en).")
     elif befehl == "testpush":
         sys.exit(0 if push("To-Do", "Testnachricht – Erinnerungen kommen hier an.", BASE_URL or None) else 1)
     else:
