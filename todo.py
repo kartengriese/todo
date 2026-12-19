@@ -5,7 +5,7 @@ Starten:       python todo.py            (lokal, Port 5070)
 Server:        gunicorn -w 2 -b 127.0.0.1:5070 todo:app
 Erinnerungen:  python todo.py erinnern    (täglich per Timer; schickt Vorfristen und Termine per ntfy)
 Testnachricht: python todo.py testpush
-Sendungen:     python todo.py mails      (per Timer alle 10 Minuten; holt Tracking-Links aus neuen Mails)
+Sendungen:     python todo.py mails      (per Timer stündlich; holt Tracking-Links aus neuen Mails)
 
 Umgebungsvariablen:
   TODO_PASSWORT  Passwort für den Login (Standard: todo)

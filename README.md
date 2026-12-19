@@ -2,7 +2,7 @@
 
 Veranstaltungen mit Datum, Vorfristen und ihren To-Dos (Unterkunft, Geschenk, …), Unterpunkte, Notizen (auch als eigene Notizliste je Veranstaltung, z. B. Geschenkideen), Vorlagen und regelmäßige Veranstaltungen (wöchentlich bis jährlich).
 
-Zweiter Reiter **Sendungen**: liest alle 10 Minuten neue Mails im Postfach (IMAP, nur lesen) und merkt sich bei Versandmails Shop, Datum und den Tracking-Link. Antippen öffnet die Sendungsverfolgung, Haken = angekommen (Zustellmails haken automatisch ab). Falsche Treffer: löschen oder Absender ignorieren.
+Zweiter Reiter **Sendungen**: liest stündlich neue Mails im Postfach (IMAP, nur lesen) und merkt sich bei Versandmails Shop, Datum und den Tracking-Link. Antippen öffnet die Sendungsverfolgung, Haken = angekommen (Zustellmails haken automatisch ab). Falsche Treffer: löschen oder Absender ignorieren.
 
 Eine Flask-Datei (`todo.py`), Daten in SQLite.
 

@@ -196,7 +196,7 @@ Persistent=true
 WantedBy=timers.target
 UNIT
 
-echo "== Sendungen aus den Mails (alle 10 Minuten)"
+echo "== Sendungen aus den Mails (stündlich)"
 cat > /etc/systemd/system/todo-mails.service <<UNIT
 [Unit]
 Description=To-Do: Tracking-Links aus neuen Mails holen
@@ -211,11 +211,11 @@ ExecStart=$APPDIR/venv/bin/python todo.py mails
 UNIT
 cat > /etc/systemd/system/todo-mails.timer <<UNIT
 [Unit]
-Description=To-Do: alle 10 Minuten Mails nach Sendungen durchsehen
+Description=To-Do: stuendlich Mails nach Sendungen durchsehen
 
 [Timer]
 OnBootSec=3min
-OnUnitActiveSec=10min
+OnUnitActiveSec=1h
 
 [Install]
 WantedBy=timers.target
@@ -294,7 +294,7 @@ if curl -fsS -o /dev/null "http://127.0.0.1:$PORT/login"; then
         echo "Sendungen: Postfach $MAILUSER wird abgerufen (beim ersten Mal die letzten 30 Tage) …"
         if systemd-run --wait --quiet --pipe -p User=todo -p Group=todo -p EnvironmentFile="$ENVFILE" \
                 -p WorkingDirectory="$APPDIR" "$APPDIR/venv/bin/python" todo.py mails; then
-            echo "Klappt – danach automatisch alle 10 Minuten."
+            echo "Klappt – danach automatisch stündlich."
         else
             echo "!! Mailabruf ging nicht (Passwort falsch?). Neu eingeben mit:  bash $APPDIR/deploy/install.sh --mail"
         fi
