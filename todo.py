@@ -6,7 +6,7 @@ Server:        gunicorn -w 2 -b 127.0.0.1:5070 todo:app
 Erinnerungen:  python todo.py erinnern    (täglich per Timer; schickt Vorfristen und Termine per ntfy)
 Testnachricht: python todo.py testpush
 Sendungen:     python todo.py mails      (per Timer stündlich; holt Tracking-Links aus neuen Mails)
-Ausflüge:      Startliste in ausfluege_start.json (wird beim ersten Start einmal eingelesen)
+Ausflüge:      Startliste in ausfluege_start.json (neue Einträge kommen beim Start dazu)
 
 Umgebungsvariablen:
   TODO_PASSWORT  Passwort für den Login (Standard: todo)
@@ -208,7 +208,6 @@ def spalte_ergaenzen(conn, tabelle, spalte, art):
 
 def einrichten(conn):
     neu = not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'vorlage'").fetchone()
-    ausflug_neu = not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'ausflug'").fetchone()
     # Spalten, die nach der ersten Version dazugekommen sind
     spalte_ergaenzen(conn, "punkt", "eltern_id", "INTEGER REFERENCES punkt(id) ON DELETE CASCADE")
     for spalte, art in (("menge", "REAL"), ("einheit", "TEXT"), ("tage", "INTEGER")):
@@ -226,23 +225,32 @@ def einrichten(conn):
             ("Dienstreise", "Zugdaten buchen\nHotel buchen\nUnterlagen vorbereiten\nKoffer packen\nReisekosten abrechnen"),
         ])
         conn.commit()
-    if ausflug_neu:
-        ausfluege_einspielen(conn)
+    ausfluege_einspielen(conn)
 
 
 def ausfluege_einspielen(conn):
-    """Startliste der Ausflugsziele und die Vorlage „Ausflug“ – nur einmal, auch wenn zwei Worker gleichzeitig starten."""
+    """Neue Ziele aus der Startliste übernehmen. Was einmal übernommen wurde, kommt nicht wieder – auch wenn es
+    gelöscht oder umbenannt wurde. Sicher, auch wenn zwei Worker gleichzeitig starten."""
     datei = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ausfluege_start.json")
+    if not os.path.exists(datei):
+        return
+    with open(datei, encoding="utf-8") as f:
+        liste = json.load(f)
     conn.execute("BEGIN IMMEDIATE")
-    if not conn.execute("SELECT COUNT(*) FROM ausflug").fetchone()[0] and os.path.exists(datei):
-        with open(datei, encoding="utf-8") as f:
-            for a in json.load(f):
-                conn.execute(f"INSERT INTO ausflug ({', '.join(AUSFLUG_FELDER)}, angelegt) VALUES "
-                             f"({', '.join('?' * len(AUSFLUG_FELDER))}, ?)",
-                             (*[a.get(feld, "") for feld in AUSFLUG_FELDER], heute().isoformat()))
-        if not conn.execute("SELECT 1 FROM vorlage WHERE name = 'Ausflug'").fetchone():
-            conn.execute("INSERT INTO vorlage (name, punkte) VALUES (?, ?)",
-                         ("Ausflug", "Wickeltasche packen\nSnacks und Trinken\nWechselkleidung"))
+    stand = conn.execute("SELECT wert FROM stand WHERE schluessel = 'ausfluege_import'").fetchone()
+    bekannt = set(json.loads(stand[0])) if stand else set()
+    bekannt |= {r[0].casefold() for r in conn.execute("SELECT name FROM ausflug")}
+    for a in liste:
+        if a["name"].casefold() not in bekannt:
+            conn.execute(f"INSERT INTO ausflug ({', '.join(AUSFLUG_FELDER)}, angelegt) VALUES "
+                         f"({', '.join('?' * len(AUSFLUG_FELDER))}, ?)",
+                         (*[a.get(feld, "") for feld in AUSFLUG_FELDER], heute().isoformat()))
+            bekannt.add(a["name"].casefold())
+    if not stand and not conn.execute("SELECT 1 FROM vorlage WHERE name = 'Ausflug'").fetchone():
+        conn.execute("INSERT INTO vorlage (name, punkte) VALUES (?, ?)",
+                     ("Ausflug", "Wickeltasche packen\nSnacks und Trinken\nWechselkleidung"))
+    conn.execute("INSERT INTO stand (schluessel, wert) VALUES ('ausfluege_import', ?) "
+                 "ON CONFLICT(schluessel) DO UPDATE SET wert = excluded.wert", (json.dumps(sorted(bekannt)),))
     conn.commit()
 
 
@@ -1117,7 +1125,7 @@ def sendung(sid):
 PAUSE_MONATE = 3        # nach einem Besuch so lange nicht vorschlagen
 ANZAHL_VORSCHLAEGE = 5
 KATEGORIEN = ["Tiere", "Natur & Draußen", "Spielen", "Café & Kuchen", "Museum & Entdecken", "Einkaufen", "Baden",
-              "Freizeitpark"]
+              "Freizeitpark", "Saisonal"]
 DAUER = {"kurz": "1–2 Std.", "halb": "halber Tag", "tag": "ganzer Tag"}
 WETTER = {"draussen": "draußen", "drinnen": "drinnen", "beides": "drinnen & draußen"}
 PARKEN = {"direkt": "direkt dran", "kurz": "kurzer Fußweg", "weit": "weiter Fußweg", "?": "?"}
