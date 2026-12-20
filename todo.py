@@ -1889,10 +1889,12 @@ document.getElementById("datum").addEventListener("change", e => {
   <span class="chip {{ ampel(a.hund) }}">Hund: {{ a.hund }}</span>
 </div>
 {% endmacro %}
-{% macro route(a) %}https://www.google.com/maps/search/?api=1&query={{ (a.name ~ ', ' ~ (a.adresse or a.ort))|urlencode }}{% endmacro %}""",
+{% macro ziel(a) %}{{ (a.name ~ ', ' ~ (a.adresse or a.ort))|urlencode }}{% endmacro %}
+{% macro google(a) %}https://www.google.com/maps/search/?api=1&query={{ ziel(a) }}{% endmacro %}
+{% macro route(a) %}https://www.google.com/maps/dir/?api=1&destination={{ ziel(a) }}{% endmacro %}""",
 
 "ausfluege.html": """{% extends "base.html" %}
-{% from "ausflug_chips.html" import chips, route with context %}
+{% from "ausflug_chips.html" import chips, route, google with context %}
 {% block titel %}Ausflüge{% endblock %}
 {% block inhalt %}
 <form class="karte" method="get">
@@ -1917,7 +1919,7 @@ document.getElementById("datum").addEventListener("change", e => {
 {% for a in liste %}
 <div class="karte">
   <div class="kopf"><h2><a href="{{ url_for('ausflug', aid=a.id) }}" style="color:inherit;text-decoration:none">{{ a.name }}</a></h2><span class="meta">{{ a.kategorie }}</span></div>
-  <p class="meta" style="white-space:normal">{{ a.ort }} · {{ 'zuletzt ' ~ (a.letzter|datum) if a.letzter else 'noch nie da gewesen' }}</p>
+  <p class="meta" style="white-space:normal">{{ a.ort }} · {{ 'zuletzt ' ~ (a.letzter|datum) if a.letzter else 'noch nie da gewesen' }} · <a href="{{ google(a) }}" target="_blank" rel="noopener noreferrer" style="color:var(--akzent)">Google-Eintrag</a></p>
   {{ chips(a) }}
   {% if a.parken_info %}<p class="klein">Parken: {{ a.parken_info }}</p>{% endif %}
   {% if a.notiz %}<p class="notiz">{{ a.notiz }}</p>{% endif %}
@@ -1958,7 +1960,7 @@ document.getElementById("datum").addEventListener("change", e => {
 {% endblock %}""",
 
 "ausflug.html": """{% extends "base.html" %}
-{% from "ausflug_chips.html" import chips, route with context %}
+{% from "ausflug_chips.html" import chips, route, google with context %}
 {% block titel %}{{ a.name }}{% endblock %}
 {% block inhalt %}
 <h1><a href="{{ url_for('ausfluege') }}" style="color:inherit">‹ Ausflüge</a></h1>
@@ -1977,6 +1979,7 @@ document.getElementById("datum").addEventListener("change", e => {
   {% elif status == 'aus' %}<p class="dringend" style="margin-top:.4rem">Wird nicht mehr vorgeschlagen.</p>{% endif %}
   <div class="aktionen" style="margin-top:.7rem">
     <a class="knopf zweit" href="{{ route(a) }}" target="_blank" rel="noopener noreferrer">Route</a>
+    <a class="knopf zweit" href="{{ google(a) }}" target="_blank" rel="noopener noreferrer">Google</a>
     {% if a.link %}<a class="knopf zweit" href="{{ a.link }}" target="_blank" rel="noopener noreferrer">Website</a>{% endif %}
   </div>
 </div>
