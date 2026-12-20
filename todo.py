@@ -43,6 +43,7 @@ from zoneinfo import ZoneInfo
 
 from flask import Flask, abort, g, redirect, render_template, request, session, url_for
 from jinja2 import DictLoader
+from markupsafe import Markup, escape
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "bitte-aendern")
@@ -314,6 +315,7 @@ def pi_projekte_einspielen(conn):
         neu_installiert = False
     conn.commit()
     pi_nachtraege_einspielen(conn, neu_installiert)
+    pi_links_einspielen(conn)
 
 
 # Ergänzungen für Pi-Projekte, die nach dem ersten Einlesen dazukamen. Jeder Eintrag wird genau einmal
@@ -321,6 +323,108 @@ def pi_projekte_einspielen(conn):
 PI_NACHTRAEGE = {
     "pool-roboter-2026-12-20": ("Pool-Automatik", 'Poolroboter Dolphin E25: Automatikmodus am Netzteil testen\n- Timer-Taste 10 Sekunden halten, dann Ein-Taste drücken, dann Stecker ziehen\n- Stecker wieder einstecken (evtl. zweimal) – läuft der Roboter von selbst los?\n- Wenn ja: Netzteil an eigene Shelly-Außensteckdose, Pi schaltet nach Zeitplan\nPoolroboter Dolphin E25: Falls kein Automatikmodus – SwitchBot Bot auf die Ein-Taste\n- SwitchBot Bot kaufen und vor die Ein-Taste am Netzteil kleben\n- ESP32 mit ESPHome als Bluetooth-Proxy in die Nähe des Netzteils\n- In Home Assistant über die SwitchBot-Integration einbinden', ['Poolroboter (Chat 20.12.): Der Dolphin E25 hat weder WLAN noch Bluetooth, am Netzteil gibt es nur Ein/Aus und den Wochentimer (1 = täglich, 2 = jeden zweiten Tag, 3 = dreimal pro Woche, endet nach 7 Tagen). Ob der versteckte Automatikmodus (startet bei Strom an) beim E25 geht, ist nicht belegt – bestätigt nur für E20, E30, S200. Im Automatikmodus läuft kein Wochentimer, die Steckdose muss zwischen zwei Läufen aus sein. Zuerst den kostenlosen Test am Netzteil machen, erst dann SwitchBot.']),
 }
+
+
+# Kauflinks für die Pi-Projekte: (Projekt, To-Do oder Unterpunkt) -> Notiz. Wird genau einmal übernommen und nur,
+# wenn die Notiz noch leer ist – eigene Notizen bleiben stehen. Preise: Stand 20.12.2026.
+PI_LINKS_STAND = "pi_links_2026-12-20"
+PI_LINKS = {
+    ("Schreibtisch-Display (Dashboard)", "Touch Display 2, 5 Zoll – Berrybase 43,50 €"):
+        "Berrybase 43,50 €, lieferbar\nhttps://www.berrybase.de/raspberry-pi-touch-display-2-5-portrait",
+    ("Schreibtisch-Display (Dashboard)", "Waveshare-Gehäuse für Pi 5 und 5-Zoll-Display – Berrybase 11,90 €"):
+        "Berrybase 11,90 €, lieferbar\nhttps://www.berrybase.de/waveshare-schutzgehaeuse-raspberry-pi-5-5-zoll-touch-display-2-hat-kompatibel-tisch-wandmontage",
+    ("Schreibtisch-Display (Dashboard)", "Imager auf dem PC installieren"):
+        "Kostenlos, Download für Windows\nhttps://www.raspberrypi.com/software/",
+    ("Schreibtisch-Display (Dashboard)", "Kartenleser besorgen, falls der PC keinen SD-Slot hat"):
+        "Berrybase 3,90 € (microSD, USB-A und USB-C), lieferbar\nhttps://www.berrybase.de/2in1-microsd-cardreader-mit-usb-a-und-usb-c-stecker-usb-2.0-schwarz",
+    ("Licht am Platz mit Anwesenheitserkennung", "mmWave-Sensor HLK-LD2410, Version ohne Bluetooth (ca. 4–5 €)"):
+        "eBay ca. 4,30 € plus ca. 5 € Versand, kommt aus China\nhttps://www.ebay.de/itm/403928784807",
+    ("Licht am Platz mit Anwesenheitserkennung", "Jumper-Kabel Buchse–Buchse"):
+        "Berrybase 1,60 € (40 Stück, 10 cm, trennbar), lieferbar\nhttps://www.berrybase.de/40pin-jumper-dupont-kabel-female-female-trennbar",
+    ("Licht am Platz mit Anwesenheitserkennung", "Lichtsensor BH1750"):
+        "Berrybase 2,40 €, lieferbar\nhttps://www.berrybase.de/en/bh1750-digital-light-sensor",
+    ("Licht am Platz mit Anwesenheitserkennung", "Shelly Plug M Gen3 für das Licht (12,90 €)"):
+        "Shelly-Shop 12,90 €, auf Lager\nhttps://www.shelly.com/de/products/shelly-plug-m-gen3-white",
+    ("Heizung mit Home Assistant", "Sonoff Dongle Plus MG24 – Berrybase 32,90 €"):
+        "Berrybase jetzt 29,90 €, lieferbar\nhttps://www.berrybase.de/sonoff-dongle-plus-mg24-zigbee-thread-usb-dongle-fuer-home-assistant-openhab-zigbee2mqtt",
+    ("Heizung mit Home Assistant", "2× Thermostat Sonoff TRVZB (ca. 20–23 € pro Stück)"):
+        "Preisvergleich: ab ca. 24,90 € plus Versand (Stand 17.12.)\nhttps://preisvergleich.heise.de/sonoff-trvzb-heizkoerperthermostat-a3050810.html",
+    ("Heizung mit Home Assistant", "2× Fensterkontakt Sonoff SNZB-04P"):
+        "Berrybase 11,80 €, aktuell nicht lieferbar\nhttps://www.berrybase.de/sonoff-snzb-04p-door-window-sensor-tuer-und-fensterkontakt-zigbee\n"
+        "Sonst eBay (SNZB-04PR1) 15,90 €\nhttps://www.ebay.de/p/20070234255",
+    ("Sprachassistent statt Alexa", "Home Assistant Voice Preview Edition kaufen (ca. 60–75 €)"):
+        "Berrybase 64,90 €, aktuell nicht lieferbar – dort kann man sich benachrichtigen lassen\nhttps://www.berrybase.de/home-assistant-voice-preview-edition",
+    ("Sprachassistent statt Alexa", "USB-C-Netzteil für den Lautsprecher (mind. 5 V / 2 A, nicht dabei)"):
+        "Offizielles Raspberry-Pi-Netzteil 5,1 V / 3 A, Berrybase 7,90 €, lieferbar\nhttps://www.berrybase.de/offizielles-raspberry-pi-usb-c-netzteil-5-1v-3-0a-eu-schwarz",
+    ("Pool-Automatik", "Shelly Outdoor Plug S Gen3 (IP44) kaufen und Zeitplan einrichten"):
+        "Shelly-Shop 32 €, im Preisvergleich ab ca. 15–18 €\nhttps://preisvergleich.heise.de/shelly-outdoor-plug-s-gen3-a3414365.html\nhttps://www.shelly.com/de/products/shelly-outdoor-plug-s-gen3",
+    ("Pool-Automatik", "ESP32 mit Netzteil in wasserdichter Box"):
+        "ESP32 bei Berrybase 6,80 € (ungelötet), lieferbar\nhttps://www.berrybase.de/berrybase-nodemcu-esp32-dev-board-wroom32-240-mhz-dual-core-cp2102-34-gpio-5v-ungeloetet",
+    ("Pool-Automatik", "Temperaturfühler DS18B20"):
+        "Berrybase 2,70 € (wasserdicht, 1 m Kabel), lieferbar\nhttps://www.berrybase.de/en/detail/019234a366f87133892803ff381b0afd",
+    ("Pool-Automatik", "Atlas Scientific pH-Kit"):
+        "RobotShop 175,99 €, zuletzt „bald wieder da“\nhttps://eu.robotshop.com/products/atlas-scientific-ph-sensor-kit",
+    ("Pool-Automatik", "Atlas Scientific Redox-Kit"):
+        "Beim Hersteller 185 $\nhttps://atlas-scientific.com/orp-kit/",
+    ("Pool-Automatik", "2× Elektrodenhalter mit Anbohrschelle"):
+        "eBay 18,40 € pro Stück (für 12-mm-Sonden)\nhttps://www.ebay.de/p/1938357976",
+    ("Pool-Automatik", "Von Granulat auf Flüssigchlor und flüssiges pH-Minus umsteigen"):
+        "Flüssigchlor 13 %, 25 kg – eBay 53,40 €\nhttps://www.ebay.de/p/1404718867\n"
+        "pH-Minus flüssig, 20 kg – eBay 42,90 €\nhttps://www.ebay.de/itm/225690630927",
+    ("Pool-Automatik", "2 Schlauchpumpen 12 V, geschaltet über Relais oder MOSFET am ESP32"):
+        "Schlauchpumpe 12 V, Berrybase 28,90 € pro Stück, lieferbar\nhttps://www.berrybase.de/adafruit-peristaltische-fluessigkeitspumpe-mit-silikonschlauch-12v-dc\n"
+        "MOSFET-Modul (schaltet 12 V mit 3,3 V vom ESP32), eBay ca. 4,40 € plus Versand, kommt aus China\nhttps://www.ebay.de/itm/387075160239",
+    ("Pool-Automatik", "2 Impfventile mit Anbohrschellen im Rücklauf hinter dem Filter"):
+        "Impfventil G1/2\", 4x6 mm, eBay 21 €\nhttps://www.ebay.de/itm/354545129475\n"
+        "Anbohrschelle, Variante Ø50x1/2\" wählen (vorher Rohr messen), eBay ca. 2,20 €\nhttps://www.ebay.de/itm/166816675397",
+    ("Pool-Automatik", "Chemiefester Dosierschlauch PE 4x6 mm"):
+        "PTFE 4x6 mm, eBay 4,40 € – Länge in der Anzeige prüfen\nhttps://www.ebay.de/itm/126298021298",
+    ("Pool-Automatik", "Schwimmerschalter und Auffangwannen für die Kanister"):
+        "Schwimmerschalter Berrybase 1,80 €, lieferbar\nhttps://www.berrybase.de/en/vertical-float-switch",
+}
+
+
+def pi_links_einspielen(conn):
+    conn.execute("BEGIN IMMEDIATE")
+    if not conn.execute("SELECT 1 FROM stand WHERE schluessel = ?", (PI_LINKS_STAND,)).fetchone():
+        for (projekt, titel), notiz in PI_LINKS.items():
+            conn.execute("""UPDATE punkt SET notiz = ? WHERE notiz = '' AND titel = ? AND veranstaltung_id IN
+                (SELECT id FROM veranstaltung WHERE bereich = 'pi' AND titel = ?)""", (notiz, titel, projekt))
+        conn.execute("INSERT INTO stand (schluessel, wert) VALUES (?, ?)", (PI_LINKS_STAND, heute().isoformat()))
+    conn.commit()
+
+
+URL = re.compile(r"https?://[^\s<>\"]+")
+
+
+@app.template_filter("links")
+def links_aus(text):
+    return [u.rstrip(".,;)") for u in URL.findall(text or "")]
+
+
+@app.template_filter("ohne_links")
+def ohne_links(text):
+    """Text ohne die Adressen – für Listen, in denen die Links als eigene Knöpfe daneben stehen."""
+    return "\n".join(z.strip() for z in URL.sub("", text or "").splitlines() if z.strip())
+
+
+@app.template_filter("domain")
+def domain(url):
+    host = urlsplit(url).hostname or url
+    return host.removeprefix("www.").removeprefix("eu.").removeprefix("preisvergleich.")
+
+
+@app.template_filter("verlinkt")
+def verlinkt(text):
+    """Adressen in einem Text anklickbar machen (öffnen in neuem Tab)."""
+    teile, start = [], 0
+    for m in URL.finditer(text or ""):
+        url = m.group(0).rstrip(".,;)")
+        teile += [escape(text[start:m.start()]),
+                  Markup('<a href="{0}" target="_blank" rel="noopener" class="kauf">{1} ›</a>').format(url, domain(url))]
+        start = m.start() + len(url)
+    teile.append(escape((text or "")[start:]))
+    return Markup("").join(teile)
 
 
 def pi_nachtraege_einspielen(conn, neu_installiert):
@@ -786,7 +890,11 @@ def pi_projekte():
     schritte = {v["id"]: [r["titel"] for r in db().execute(
         "SELECT titel FROM punkt WHERE veranstaltung_id = ? AND eltern_id IS NULL AND erledigt IS NULL ORDER BY id LIMIT 2",
         (v["id"],))] for v in offen}
-    return render_template("pi.html", offen=offen, fertig=fertig, schritte=schritte)
+    einkauf = db().execute("""SELECT p.id, p.titel, p.notiz, v.id AS vid, v.titel AS projekt FROM punkt p
+        JOIN veranstaltung v ON v.id = p.veranstaltung_id
+        WHERE v.bereich = 'pi' AND v.abgeschlossen IS NULL AND p.erledigt IS NULL AND p.notiz LIKE '%http%'
+        ORDER BY v.id, p.id""").fetchall()
+    return render_template("pi.html", offen=offen, fertig=fertig, schritte=schritte, einkauf=einkauf)
 
 
 # ---------------------------------------------------------------- To-Dos
@@ -1480,6 +1588,8 @@ ul.liste li:last-child{border:0}
 ul.liste a.text{flex:1;min-width:0;color:inherit;text-decoration:none}
 .klein{display:block;color:var(--grau);font-size:.85rem;white-space:pre-line}
 .meta{color:var(--grau);font-size:.85rem;white-space:nowrap;font-variant-numeric:tabular-nums}
+a.kauf{font-size:.85rem;color:var(--akzent);white-space:nowrap;text-decoration:none}
+.kaeufe{display:flex;flex-direction:column;align-items:flex-end;gap:.15rem}
 .balken{height:4px;background:var(--linie);border-radius:2px;margin-top:.35rem;overflow:hidden}
 .balken i{display:block;height:100%;background:var(--akzent)}
 form.haken{margin:0;flex:none}
@@ -1638,7 +1748,7 @@ document.getElementById("neu-von").addEventListener("change", e => {
   {% if naechster and not v.abgeschlossen %}{% set w = v.wiederholung|wiederholung %}<p class="klein" style="margin:.3rem 0">{{ w[:1]|upper }}{{ w[1:] }} – beim Abschließen wird der nächste Termin ({{ naechster.isoformat()|tag }}) mit denselben To-Dos angelegt. Ist alles erledigt, passiert das nach dem Termin automatisch.</p>{% endif %}
   {% elif v.bereich != 'pi' %}<p class="dringend">Noch kein Datum – bitte unter „Bearbeiten“ eintragen.</p>{% endif %}
   {% if v.abgeschlossen %}<p class="meta">Abgeschlossen am {{ v.abgeschlossen|datum }}</p>{% endif %}
-  {% if v.notiz %}<p class="notiz">{{ v.notiz }}</p>{% endif %}
+  {% if v.notiz %}<p class="notiz">{{ v.notiz|verlinkt }}</p>{% endif %}
   {% if v.ausflug_id %}<p class="klein" style="margin-top:.4rem"><a href="{{ url_for('ausflug', aid=v.ausflug_id) }}" style="color:var(--akzent)">Zum Ausflugsziel ›</a> Nach dem Termin abschließen = Besuch wird eingetragen.</p>{% endif %}
 </div>
 
@@ -1648,7 +1758,8 @@ document.getElementById("neu-von").addEventListener("change", e => {
   {% for p in punkte %}
     <li class="{{ 'erledigt' if p.erledigt }}" id="p{{ p.id }}">
       <form class="haken" method="post" action="{{ url_for('haken', pid=p.id) }}"><button aria-label="abhaken"></button></form>
-      <a class="text" href="{{ url_for('punkt', pid=p.id) }}"><span class="t">{{ p.titel }}</span>{% if p.notiz %}<span class="klein">{{ p.notiz }}</span>{% endif %}</a>
+      <a class="text" href="{{ url_for('punkt', pid=p.id) }}"><span class="t">{{ p.titel }}</span>{% if p.notiz|ohne_links %}<span class="klein">{{ p.notiz|ohne_links }}</span>{% endif %}</a>
+      {% if p.notiz|links %}<span class="kaeufe">{% for l in p.notiz|links %}<a class="kauf" href="{{ l }}" target="_blank" rel="noopener">{{ l|domain }} ›</a>{% endfor %}</span>{% endif %}
       {% if p.unter %}<span class="meta">{{ p.unter_fertig }}/{{ p.unter }} ›</span>{% endif %}
     </li>
   {% endfor %}
@@ -1756,6 +1867,7 @@ document.getElementById("datum").addEventListener("change", e => {
   {% endif %}
   <label for="notiz">Notiz</label>
   <textarea id="notiz" name="notiz" placeholder="Links, Preise, Bestellnummer …">{{ p.notiz }}</textarea>
+  {% if p.notiz|links %}<p class="klein">{% for l in p.notiz|links %}<a class="kauf" href="{{ l }}" target="_blank" rel="noopener">{{ l|domain }} öffnen ›</a>{% if not loop.last %} · {% endif %}{% endfor %}</p>{% endif %}
   {% if p.erledigt %}<p class="meta">Erledigt am {{ p.erledigt|datum }}</p>{% endif %}
   <button>Speichern</button>
 </form>
@@ -1778,7 +1890,8 @@ document.getElementById("datum").addEventListener("change", e => {
       <form class="haken" method="post" action="{{ url_for('haken', pid=u.id) }}"><button aria-label="abhaken"></button></form>
       <a class="text" href="{{ url_for('punkt', pid=u.id) }}"><span class="t">{% if n is not none %}<strong>{{ n }}×</strong> {% endif %}{{ u.titel }}</span>
         {% if u.menge and n is none %}<span class="klein">{{ regel_text(u.menge, u.einheit) }}</span>{% endif %}
-        {% if u.notiz %}<span class="klein">{{ u.notiz }}</span>{% endif %}</a>
+        {% if u.notiz|ohne_links %}<span class="klein">{{ u.notiz|ohne_links }}</span>{% endif %}</a>
+      {% if u.notiz|links %}<span class="kaeufe">{% for l in u.notiz|links %}<a class="kauf" href="{{ l }}" target="_blank" rel="noopener">{{ l|domain }} ›</a>{% endfor %}</span>{% endif %}
     </li>
   {% endfor %}
   </ul>
@@ -2107,6 +2220,22 @@ document.getElementById("datum").addEventListener("change", e => {
   </ul>
   {% else %}<p class="leer">Keine offenen Pi-Projekte.</p>{% endif %}
 </div>
+
+{% if einkauf %}
+<details class="karte" id="einkauf">
+  <summary>Einkaufsliste ({{ einkauf|length }} offen)</summary>
+  {% for projekt, punkte in einkauf|groupby('vid') %}
+  <h2 style="margin-top:.8rem">{{ punkte[0].projekt }}</h2>
+  <ul class="liste">
+  {% for p in punkte %}
+    <li><a class="text" href="{{ url_for('punkt', pid=p.id) }}"><span class="t">{{ p.titel }}</span><span class="klein">{{ p.notiz|ohne_links }}</span></a>
+      <span class="kaeufe">{% for l in p.notiz|links %}<a class="kauf" href="{{ l }}" target="_blank" rel="noopener">{{ l|domain }} ›</a>{% endfor %}</span></li>
+  {% endfor %}
+  </ul>
+  {% endfor %}
+  <p class="klein">Gekauft? Im Projekt abhaken, dann verschwindet es hier. Preise: Stand 20.12.2026.</p>
+</details>
+{% endif %}
 
 <form class="karte" method="post">
   <label for="titel" style="margin-top:0">Neues Pi-Projekt</label>
