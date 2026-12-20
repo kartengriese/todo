@@ -6,6 +6,8 @@ Zweiter Reiter **Sendungen**: liest stündlich neue Mails im Postfach (IMAP, nur
 
 Dritter Reiter **Ausflüge**: Ziele für Ausflüge mit Kind (und ggf. Hund) im Umkreis von etwa einer Stunde um Gernsheim. Zeigt täglich 5 Vorschläge aus verschiedenen Kategorien, filterbar nach Hund, Schlechtwetter, Dauer und Fahrzeit; „Andere Vorschläge“ blättert weiter. Je Ziel: Kartenzahlung, Parken (wie nah, Details), Hund erlaubt, Kosten, Saison, Route in Google Maps. „Waren wir heute“ trägt einen Besuch ein – danach wird das Ziel 3 Monate nicht vorgeschlagen (`PAUSE_MONATE`). Ziele außerhalb ihrer Saison (z. B. Freizeitparks 4–10) werden ebenfalls ausgeblendet. „Einplanen“ legt eine Veranstaltung mit Adresse, Parken und Kartenzahlung an (bei unbekannter oder fehlender Kartenzahlung zusätzlich das To-Do „Bargeld einstecken“); wird sie nach dem Termin abgeschlossen, zählt das als Besuch. Die Startliste steht in `ausfluege_start.json`; neue Einträge dort kommen beim nächsten Start dazu, gelöschte oder umbenannte Ziele kommen nicht wieder. „?“ heißt noch unbekannt.
 
+Vierter Reiter **Pi**: Projekte rund um den Raspberry Pi (Display, Licht am Platz, Heizung, Sprachassistent, Pool). Funktionieren wie Veranstaltungen – To-Dos mit Unterpunkten, Notizen, Abschließen –, brauchen aber kein Datum und erscheinen nicht in der Übersicht. Bekommt ein Projekt einen Termin, kommen die Erinnerungen trotzdem. Die Startliste mit den Notizen aus den Chats steht in `pi_projekte_start.json` und wird nur einmal eingelesen.
+
 Eine Flask-Datei (`todo.py`), Daten in SQLite.
 
 ## Server

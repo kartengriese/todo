@@ -7,6 +7,7 @@ Erinnerungen:  python todo.py erinnern    (täglich per Timer; schickt Vorfriste
 Testnachricht: python todo.py testpush
 Sendungen:     python todo.py mails      (per Timer stündlich; holt Tracking-Links aus neuen Mails)
 Ausflüge:      Startliste in ausfluege_start.json (neue Einträge kommen beim Start dazu)
+Pi-Projekte:   Startliste in pi_projekte_start.json (wird einmal eingelesen)
 
 Umgebungsvariablen:
   TODO_PASSWORT  Passwort für den Login (Standard: todo)
@@ -91,7 +92,8 @@ CREATE TABLE IF NOT EXISTS veranstaltung (
     wiederholung  TEXT NOT NULL DEFAULT '',
     vorgaenger_id INTEGER,
     bis           TEXT,
-    ausflug_id    INTEGER
+    ausflug_id    INTEGER,
+    bereich       TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS punkt (
     id               INTEGER PRIMARY KEY,
@@ -214,7 +216,7 @@ def einrichten(conn):
         spalte_ergaenzen(conn, "punkt", spalte, art)
     for spalte, art in (("datum", "TEXT"), ("vorfrist1", "TEXT"), ("vorfrist2", "TEXT"),
                         ("wiederholung", "TEXT NOT NULL DEFAULT ''"), ("vorgaenger_id", "INTEGER"), ("bis", "TEXT"),
-                        ("ausflug_id", "INTEGER")):
+                        ("ausflug_id", "INTEGER"), ("bereich", "TEXT NOT NULL DEFAULT ''")):
         spalte_ergaenzen(conn, "veranstaltung", spalte, art)
     for spalte in ("status", "status_zeit"):
         spalte_ergaenzen(conn, "sendung", spalte, "TEXT")
@@ -226,6 +228,7 @@ def einrichten(conn):
         ])
         conn.commit()
     ausfluege_einspielen(conn)
+    pi_projekte_einspielen(conn)
 
 
 def ausfluege_einspielen(conn):
@@ -253,6 +256,31 @@ def ausfluege_einspielen(conn):
                  "ON CONFLICT(schluessel) DO UPDATE SET wert = excluded.wert", (json.dumps(sorted(bekannt)),))
     conn.commit()
 
+
+def pi_projekte_einspielen(conn):
+    """Pi-Projekte samt To-Dos und Notizen aus pi_projekte_start.json – nur einmal (gemerkt in 'stand')."""
+    datei = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pi_projekte_start.json")
+    conn.execute("BEGIN IMMEDIATE")
+    if not conn.execute("SELECT 1 FROM stand WHERE schluessel = 'pi_start'").fetchone() and os.path.exists(datei):
+        tag_ = heute().isoformat()
+        with open(datei, encoding="utf-8") as f:
+            for pr in json.load(f):
+                vid = conn.execute("INSERT INTO veranstaltung (titel, notiz, angelegt, bereich) VALUES (?, ?, ?, 'pi')",
+                                   (pr["titel"], pr.get("notiz", ""), tag_)).lastrowid
+                punkte_anlegen(vid, gliedern(pr.get("punkte", "")))
+                for titel in pr.get("erledigt", []):
+                    conn.execute("UPDATE punkt SET erledigt = ? WHERE veranstaltung_id = ? AND titel = ?",
+                                 (tag_, vid, titel))
+                for text in pr.get("notizen", []):
+                    conn.execute("INSERT INTO notiz (veranstaltung_id, text, angelegt) VALUES (?, ?, ?)",
+                                 (vid, text, tag_))
+        conn.execute("INSERT INTO stand (schluessel, wert) VALUES ('pi_start', ?)", (tag_,))
+    conn.commit()
+
+
+def liste_von(v):
+    """Pi-Projekte haben ihre eigene Seite, alles andere die Übersicht."""
+    return url_for("pi_projekte") if v["bereich"] == "pi" else url_for("index")
 
 
 def veranstaltung_oder_404(vid):
@@ -581,14 +609,14 @@ LISTE_SQL = """
 SELECT v.*, COUNT(p.id) AS gesamt, COUNT(p.erledigt) AS fertig,
     (SELECT COUNT(*) FROM notiz n WHERE n.veranstaltung_id = v.id) AS notizen
 FROM veranstaltung v LEFT JOIN punkt p ON p.veranstaltung_id = v.id AND p.eltern_id IS NULL
-WHERE v.abgeschlossen IS {} NULL GROUP BY v.id ORDER BY {}
+WHERE v.abgeschlossen IS {} NULL AND v.bereich LIKE ? GROUP BY v.id ORDER BY {}
 """
 
 
 @app.route("/")
 def index():
-    offen = db().execute(LISTE_SQL.format("", "v.datum IS NULL, v.datum, v.id")).fetchall()
-    fertig = db().execute(LISTE_SQL.format("NOT", "v.datum DESC, v.id DESC")).fetchall()
+    offen = db().execute(LISTE_SQL.format("", "v.datum IS NULL, v.datum, v.id"), ("",)).fetchall()
+    fertig = db().execute(LISTE_SQL.format("NOT", "v.datum DESC, v.id DESC"), ("",)).fetchall()
     vorlagen = db().execute("SELECT * FROM vorlage ORDER BY name").fetchall()
     return render_template("index.html", offen=offen, fertig=fertig, vorlagen=vorlagen,
                            naechstes=als_naechstes(offen), heute=heute().isoformat())
@@ -638,7 +666,7 @@ def veranstaltung_bearbeiten(vid):
         if request.form.get("loeschen"):
             db().execute("DELETE FROM veranstaltung WHERE id = ?", (vid,))
             db().commit()
-            return redirect(url_for("index"))
+            return redirect(liste_von(v))
         titel = request.form.get("titel", "").strip() or v["titel"]
         tag_ = iso_datum(request.form.get("datum")) or v["datum"]
         vf = vorfristen(tag_, request.form) if tag_ else [None, None]
@@ -662,7 +690,7 @@ def abschliessen(vid):
     db().commit()
     if folge:
         return redirect(url_for("veranstaltung", vid=folge))
-    return redirect(url_for("index") if wert else url_for("veranstaltung", vid=vid))
+    return redirect(liste_von(v) if wert else url_for("veranstaltung", vid=vid))
 
 
 @app.route("/v/<int:vid>/als-vorlage", methods=["POST"])
@@ -671,6 +699,27 @@ def als_vorlage(vid):
     cur = db().execute("INSERT INTO vorlage (name, punkte) VALUES (?, ?)", (v["titel"], vorlagentext(gliederung_von(vid))))
     db().commit()
     return redirect(url_for("vorlage", vid=cur.lastrowid))
+
+
+# ---------------------------------------------------------------- Pi-Projekte
+
+@app.route("/pi", methods=["GET", "POST"])
+def pi_projekte():
+    """Projekte rund um den Raspberry Pi: wie Veranstaltungen, nur ohne Pflicht-Datum und nicht in der Übersicht."""
+    if request.method == "POST":
+        titel = request.form.get("titel", "").strip()
+        if not titel:
+            return redirect(url_for("pi_projekte"))
+        cur = db().execute("INSERT INTO veranstaltung (titel, angelegt, bereich) VALUES (?, ?, 'pi')",
+                           (titel, heute().isoformat()))
+        db().commit()
+        return redirect(url_for("veranstaltung", vid=cur.lastrowid))
+    offen = db().execute(LISTE_SQL.format("", "v.id"), ("pi",)).fetchall()
+    fertig = db().execute(LISTE_SQL.format("NOT", "v.abgeschlossen DESC, v.id"), ("pi",)).fetchall()
+    schritte = {v["id"]: [r["titel"] for r in db().execute(
+        "SELECT titel FROM punkt WHERE veranstaltung_id = ? AND eltern_id IS NULL AND erledigt IS NULL ORDER BY id LIMIT 2",
+        (v["id"],))] for v in offen}
+    return render_template("pi.html", offen=offen, fertig=fertig, schritte=schritte)
 
 
 # ---------------------------------------------------------------- To-Dos
@@ -1390,7 +1439,7 @@ label.check input{width:auto;margin:0}
 </style>
 </head><body>
 {% block header %}<header><strong>To-Do</strong>
-<a href="{{ url_for('index') }}">Übersicht</a><a href="{{ url_for('sendungen') }}">Sendungen</a><a href="{{ url_for('ausfluege') }}">Ausflüge</a><a href="{{ url_for('vorlagen') }}">Vorlagen</a></header>{% endblock %}
+<a href="{{ url_for('index') }}">Übersicht</a><a href="{{ url_for('sendungen') }}">Sendungen</a><a href="{{ url_for('ausfluege') }}">Ausflüge</a><a href="{{ url_for('pi_projekte') }}">Pi</a><a href="{{ url_for('vorlagen') }}">Vorlagen</a></header>{% endblock %}
 <main>{% block inhalt %}{% endblock %}
 <p class="version">{{ version }}</p></main>
 <script>
@@ -1500,13 +1549,14 @@ document.getElementById("neu-von").addEventListener("change", e => {
 "veranstaltung.html": """{% extends "base.html" %}
 {% block titel %}{{ v.titel }}{% endblock %}
 {% block inhalt %}
+{% if v.bereich == 'pi' %}<h1><a href="{{ url_for('pi_projekte') }}" style="color:inherit">‹ Pi-Projekte</a></h1>{% endif %}
 <div class="karte">
   <div class="kopf"><h2>{{ v.titel }}</h2><a href="{{ url_for('veranstaltung_bearbeiten', vid=v.id) }}">Bearbeiten</a></div>
   {% if v.datum %}
   <p><strong>{{ v|zeitraum }}</strong> <span class="meta">{{ v.datum|abstand }}{% if v.bis %} · {{ reisetage(v) }} Tage{% endif %}</span></p>
   <p class="meta">Vorfristen: {{ (v.vorfrist1|datum) or '–' }} und {{ (v.vorfrist2|datum) or '–' }}</p>
   {% if naechster and not v.abgeschlossen %}{% set w = v.wiederholung|wiederholung %}<p class="klein" style="margin:.3rem 0">{{ w[:1]|upper }}{{ w[1:] }} – beim Abschließen wird der nächste Termin ({{ naechster.isoformat()|tag }}) mit denselben To-Dos angelegt. Ist alles erledigt, passiert das nach dem Termin automatisch.</p>{% endif %}
-  {% else %}<p class="dringend">Noch kein Datum – bitte unter „Bearbeiten“ eintragen.</p>{% endif %}
+  {% elif v.bereich != 'pi' %}<p class="dringend">Noch kein Datum – bitte unter „Bearbeiten“ eintragen.</p>{% endif %}
   {% if v.abgeschlossen %}<p class="meta">Abgeschlossen am {{ v.abgeschlossen|datum }}</p>{% endif %}
   {% if v.notiz %}<p class="notiz">{{ v.notiz }}</p>{% endif %}
   {% if v.ausflug_id %}<p class="klein" style="margin-top:.4rem"><a href="{{ url_for('ausflug', aid=v.ausflug_id) }}" style="color:var(--akzent)">Zum Ausflugsziel ›</a> Nach dem Termin abschließen = Besuch wird eingetragen.</p>{% endif %}
@@ -1568,10 +1618,10 @@ document.getElementById("neu-von").addEventListener("change", e => {
 "veranstaltung_bearbeiten.html": """{% extends "base.html" %}
 {% block inhalt %}
 <form class="karte" method="post">
-  <label for="titel" style="margin-top:0">Veranstaltung</label>
+  <label for="titel" style="margin-top:0">{{ 'Projekt' if v.bereich == 'pi' else 'Veranstaltung' }}</label>
   <input id="titel" name="titel" value="{{ v.titel }}" required>
   <div class="zeile">
-    <div><label for="datum">Von</label><input id="datum" type="date" name="datum" value="{{ v.datum or '' }}" required></div>
+    <div><label for="datum">{{ 'Termin (optional)' if v.bereich == 'pi' else 'Von' }}</label><input id="datum" type="date" name="datum" value="{{ v.datum or '' }}" {{ '' if v.bereich == 'pi' else 'required' }}></div>
     <div><label for="bis">Bis (optional)</label><input id="bis" type="date" name="bis" value="{{ v.bis or '' }}" min="{{ v.datum or '' }}"></div>
   </div>
   <div class="zeile">
@@ -1602,8 +1652,8 @@ document.getElementById("datum").addEventListener("change", e => {
   }
 });
 </script>
-<form method="post" data-frage="Veranstaltung „{{ v.titel }}“ mit allen To-Dos löschen?">
-  <button class="warn" name="loeschen" value="1">Veranstaltung löschen</button>
+<form method="post" data-frage="{{ 'Projekt' if v.bereich == 'pi' else 'Veranstaltung' }} „{{ v.titel }}“ mit allen To-Dos löschen?">
+  <button class="warn" name="loeschen" value="1">{{ 'Projekt' if v.bereich == 'pi' else 'Veranstaltung' }} löschen</button>
 </form>
 {% endblock %}""",
 
@@ -1942,6 +1992,41 @@ document.getElementById("datum").addEventListener("change", e => {
 </div>
 {% endblock %}""",
 
+"pi.html": """{% extends "base.html" %}
+{% block titel %}Pi-Projekte{% endblock %}
+{% block inhalt %}
+<div class="karte">
+  {% if offen %}
+  <ul class="liste">
+  {% for v in offen %}
+    <li><a class="text" href="{{ url_for('veranstaltung', vid=v.id) }}">{{ v.titel }}
+      <span class="klein">{{ v.notiz.split('\n')[0]|truncate(110) if v.notiz else '' }}{% if v.notizen %} · {{ v.notizen }} {{ 'Notiz' if v.notizen == 1 else 'Notizen' }}{% endif %}</span>
+      {% if schritte[v.id] %}<span class="klein schritte">Als Nächstes: {{ schritte[v.id]|join(', ') }}</span>{% endif %}
+      {% if v.gesamt %}<div class="balken"><i style="width:{{ (100 * v.fertig / v.gesamt)|round|int }}%"></i></div>{% endif %}</a>
+      {% if v.gesamt %}<span class="meta">{{ v.fertig }}/{{ v.gesamt }}</span>{% endif %}</li>
+  {% endfor %}
+  </ul>
+  {% else %}<p class="leer">Keine offenen Pi-Projekte.</p>{% endif %}
+</div>
+
+<form class="karte" method="post">
+  <label for="titel" style="margin-top:0">Neues Pi-Projekt</label>
+  <div class="zeile"><input id="titel" name="titel" placeholder="z. B. Wetterstation im Garten" required><button>Anlegen</button></div>
+</form>
+
+{% if fertig %}
+<details class="karte">
+  <summary>Abgeschlossen ({{ fertig|length }})</summary>
+  <ul class="liste">
+  {% for v in fertig %}
+    <li><a class="text" href="{{ url_for('veranstaltung', vid=v.id) }}">{{ v.titel }}</a>
+      <span class="meta">{{ v.abgeschlossen|datum }}</span></li>
+  {% endfor %}
+  </ul>
+</details>
+{% endif %}
+{% endblock %}""",
+
 "vorlagen.html": """{% extends "base.html" %}
 {% block inhalt %}
 <div class="karte">
@@ -2005,7 +2090,7 @@ def erinnern():
     """Eine Nachricht je fälliger Vorfrist bzw. Termin – nur bei offenen To-Dos und jede nur einmal."""
     tag_heute = heute()
     von = (tag_heute - timedelta(days=NACHHOLEN)).isoformat()
-    offen = db().execute(LISTE_SQL.format("", "v.datum, v.id")).fetchall()
+    offen = db().execute(LISTE_SQL.format("", "v.datum, v.id"), ("%",)).fetchall()
     gesendet = 0
     for v in offen:
         if not v["datum"] or v["gesamt"] == v["fertig"]:
