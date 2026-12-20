@@ -231,29 +231,61 @@ def einrichten(conn):
     pi_projekte_einspielen(conn)
 
 
+# Ziele, die in der Startliste umbenannt wurden: alter Name -> neuer Name
+AUSFLUG_UMBENANNT = {"Tierpark Siegelbach": "Zoo Kaiserslautern",
+                     "Eisenbahnmuseum Darmstadt-Kranichstein": "Bahnwelt Darmstadt-Kranichstein"}
+
+
 def ausfluege_einspielen(conn):
-    """Neue Ziele aus der Startliste übernehmen. Was einmal übernommen wurde, kommt nicht wieder – auch wenn es
-    gelöscht oder umbenannt wurde. Sicher, auch wenn zwei Worker gleichzeitig starten."""
+    """Startliste abgleichen (bei jedem Start, sicher auch bei zwei Workern gleichzeitig):
+    - neue Ziele kommen dazu; was einmal übernommen wurde, kommt nicht wieder, auch wenn es gelöscht wurde
+    - bei vorhandenen Zielen werden Felder aktualisiert, die noch unbekannt („?“/leer) sind oder noch genau
+      so dastehen wie beim letzten Einlesen – was von Hand geändert wurde, bleibt"""
     datei = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ausfluege_start.json")
     if not os.path.exists(datei):
         return
     with open(datei, encoding="utf-8") as f:
         liste = json.load(f)
     conn.execute("BEGIN IMMEDIATE")
-    stand = conn.execute("SELECT wert FROM stand WHERE schluessel = 'ausfluege_import'").fetchone()
-    bekannt = set(json.loads(stand[0])) if stand else set()
-    bekannt |= {r[0].casefold() for r in conn.execute("SELECT name FROM ausflug")}
+    zeile = conn.execute("SELECT wert FROM stand WHERE schluessel = 'ausfluege_import'").fetchone()
+    gespeichert = json.loads(zeile[0]) if zeile else {}
+    if isinstance(gespeichert, list):  # frühere Form: nur die Namen
+        gespeichert = {name: {} for name in gespeichert}
+    for alt, neu in AUSFLUG_UMBENANNT.items():
+        conn.execute("UPDATE ausflug SET name = ? WHERE name = ?", (neu, alt))
+        if alt.casefold() in gespeichert:
+            gespeichert[neu.casefold()] = gespeichert.pop(alt.casefold())
+    vorhanden = {r["name"].casefold(): r for r in conn.execute("SELECT * FROM ausflug")}
+    for name in vorhanden:
+        gespeichert.setdefault(name, {})
     for a in liste:
-        if a["name"].casefold() not in bekannt:
+        schluessel = a["name"].casefold()
+        werte = {feld: a.get(feld, "") for feld in AUSFLUG_FELDER}
+        if schluessel not in gespeichert:
             conn.execute(f"INSERT INTO ausflug ({', '.join(AUSFLUG_FELDER)}, angelegt) VALUES "
-                         f"({', '.join('?' * len(AUSFLUG_FELDER))}, ?)",
-                         (*[a.get(feld, "") for feld in AUSFLUG_FELDER], heute().isoformat()))
-            bekannt.add(a["name"].casefold())
-    if not stand and not conn.execute("SELECT 1 FROM vorlage WHERE name = 'Ausflug'").fetchone():
+                         f"({', '.join('?' * len(AUSFLUG_FELDER))}, ?)", (*werte.values(), heute().isoformat()))
+            gespeichert[schluessel] = werte
+            continue
+        row = vorhanden.get(schluessel)
+        if not row:
+            continue  # gelöscht
+        vorher = gespeichert[schluessel]
+        for feld, neu in werte.items():
+            alt = row[feld]
+            unbekannt = alt in ("?", "", None)
+            unveraendert = feld in vorher and alt == vorher[feld]
+            # Adresse: Platzhalter ohne Hausnummer darf durch eine echte Adresse ersetzt werden
+            platzhalter = feld == "adresse" and not vorher and not any(c.isdigit() for c in alt or "") \
+                and any(c.isdigit() for c in neu or "")
+            if neu not in ("?", "", None) and neu != alt and (unbekannt or unveraendert or platzhalter):
+                conn.execute(f"UPDATE ausflug SET {feld} = ? WHERE id = ?", (neu, row["id"]))
+        gespeichert[schluessel] = werte
+    if not zeile and not conn.execute("SELECT 1 FROM vorlage WHERE name = 'Ausflug'").fetchone():
         conn.execute("INSERT INTO vorlage (name, punkte) VALUES (?, ?)",
                      ("Ausflug", "Wickeltasche packen\nSnacks und Trinken\nWechselkleidung"))
     conn.execute("INSERT INTO stand (schluessel, wert) VALUES ('ausfluege_import', ?) "
-                 "ON CONFLICT(schluessel) DO UPDATE SET wert = excluded.wert", (json.dumps(sorted(bekannt)),))
+                 "ON CONFLICT(schluessel) DO UPDATE SET wert = excluded.wert",
+                 (json.dumps(gespeichert, ensure_ascii=False, sort_keys=True),))
     conn.commit()
 
 
