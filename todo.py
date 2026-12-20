@@ -6,6 +6,7 @@ Server:        gunicorn -w 2 -b 127.0.0.1:5070 todo:app
 Erinnerungen:  python todo.py erinnern    (täglich per Timer; schickt Vorfristen und Termine per ntfy)
 Testnachricht: python todo.py testpush
 Sendungen:     python todo.py mails      (per Timer stündlich; holt Tracking-Links aus neuen Mails)
+Ausflüge:      Startliste in ausfluege_start.json (wird beim ersten Start einmal eingelesen)
 
 Umgebungsvariablen:
   TODO_PASSWORT  Passwort für den Login (Standard: todo)
@@ -27,6 +28,7 @@ import imaplib
 import json
 import math
 import os
+import random
 import re
 import sqlite3
 import subprocess
@@ -88,7 +90,8 @@ CREATE TABLE IF NOT EXISTS veranstaltung (
     vorfrist2     TEXT,
     wiederholung  TEXT NOT NULL DEFAULT '',
     vorgaenger_id INTEGER,
-    bis           TEXT
+    bis           TEXT,
+    ausflug_id    INTEGER
 );
 CREATE TABLE IF NOT EXISTS punkt (
     id               INTEGER PRIMARY KEY,
@@ -146,6 +149,33 @@ CREATE INDEX IF NOT EXISTS ix_sendung_mail_sendung ON sendung_mail(sendung_id);
 CREATE UNIQUE INDEX IF NOT EXISTS ix_sendung_mail_mid ON sendung_mail(message_id) WHERE message_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS absender_ignoriert (adresse TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS stand (schluessel TEXT PRIMARY KEY, wert TEXT);
+CREATE TABLE IF NOT EXISTS ausflug (
+    id          INTEGER PRIMARY KEY,
+    name        TEXT NOT NULL,
+    kategorie   TEXT NOT NULL DEFAULT '',
+    ort         TEXT NOT NULL DEFAULT '',
+    adresse     TEXT NOT NULL DEFAULT '',
+    fahrzeit    INTEGER,
+    dauer       TEXT NOT NULL DEFAULT '',
+    wetter      TEXT NOT NULL DEFAULT '',
+    hund        TEXT NOT NULL DEFAULT '?',
+    karte       TEXT NOT NULL DEFAULT '?',
+    parken      TEXT NOT NULL DEFAULT '?',
+    parken_info TEXT NOT NULL DEFAULT '',
+    kosten      TEXT NOT NULL DEFAULT '',
+    saison      TEXT NOT NULL DEFAULT '',
+    link        TEXT NOT NULL DEFAULT '',
+    notiz       TEXT NOT NULL DEFAULT '',
+    aus         INTEGER NOT NULL DEFAULT 0,
+    angelegt    TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS besuch (
+    id         INTEGER PRIMARY KEY,
+    ausflug_id INTEGER NOT NULL REFERENCES ausflug(id) ON DELETE CASCADE,
+    datum      TEXT NOT NULL,
+    notiz      TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS ix_besuch ON besuch(ausflug_id);
 """
 
 
@@ -178,12 +208,14 @@ def spalte_ergaenzen(conn, tabelle, spalte, art):
 
 def einrichten(conn):
     neu = not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'vorlage'").fetchone()
+    ausflug_neu = not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'ausflug'").fetchone()
     # Spalten, die nach der ersten Version dazugekommen sind
     spalte_ergaenzen(conn, "punkt", "eltern_id", "INTEGER REFERENCES punkt(id) ON DELETE CASCADE")
     for spalte, art in (("menge", "REAL"), ("einheit", "TEXT"), ("tage", "INTEGER")):
         spalte_ergaenzen(conn, "punkt", spalte, art)
     for spalte, art in (("datum", "TEXT"), ("vorfrist1", "TEXT"), ("vorfrist2", "TEXT"),
-                        ("wiederholung", "TEXT NOT NULL DEFAULT ''"), ("vorgaenger_id", "INTEGER"), ("bis", "TEXT")):
+                        ("wiederholung", "TEXT NOT NULL DEFAULT ''"), ("vorgaenger_id", "INTEGER"), ("bis", "TEXT"),
+                        ("ausflug_id", "INTEGER")):
         spalte_ergaenzen(conn, "veranstaltung", spalte, art)
     for spalte in ("status", "status_zeit"):
         spalte_ergaenzen(conn, "sendung", spalte, "TEXT")
@@ -194,10 +226,25 @@ def einrichten(conn):
             ("Dienstreise", "Zugdaten buchen\nHotel buchen\nUnterlagen vorbereiten\nKoffer packen\nReisekosten abrechnen"),
         ])
         conn.commit()
+    if ausflug_neu:
+        ausfluege_einspielen(conn)
 
 
-with app.app_context():
-    einrichten(db())
+def ausfluege_einspielen(conn):
+    """Startliste der Ausflugsziele und die Vorlage „Ausflug“ – nur einmal, auch wenn zwei Worker gleichzeitig starten."""
+    datei = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ausfluege_start.json")
+    conn.execute("BEGIN IMMEDIATE")
+    if not conn.execute("SELECT COUNT(*) FROM ausflug").fetchone()[0] and os.path.exists(datei):
+        with open(datei, encoding="utf-8") as f:
+            for a in json.load(f):
+                conn.execute(f"INSERT INTO ausflug ({', '.join(AUSFLUG_FELDER)}, angelegt) VALUES "
+                             f"({', '.join('?' * len(AUSFLUG_FELDER))}, ?)",
+                             (*[a.get(feld, "") for feld in AUSFLUG_FELDER], heute().isoformat()))
+        if not conn.execute("SELECT 1 FROM vorlage WHERE name = 'Ausflug'").fetchone():
+            conn.execute("INSERT INTO vorlage (name, punkte) VALUES (?, ?)",
+                         ("Ausflug", "Wickeltasche packen\nSnacks und Trinken\nWechselkleidung"))
+    conn.commit()
+
 
 
 def veranstaltung_oder_404(vid):
@@ -480,7 +527,8 @@ def wiederholung_text(schluessel):
 
 @app.context_processor
 def immer_dabei():
-    return {"version": VERSION, "wiederholungen": WIEDERHOLUNGEN, "reisetage": reisetage}
+    return {"version": VERSION, "wiederholungen": WIEDERHOLUNGEN, "reisetage": reisetage,
+            "dauer": DAUER, "wetter": WETTER, "parken": PARKEN, "kategorien": KATEGORIEN, "pause_monate": PAUSE_MONATE}
 
 
 # ---------------------------------------------------------------- Login
@@ -600,6 +648,8 @@ def abschliessen(vid):
     v = veranstaltung_oder_404(vid)
     wert = None if v["abgeschlossen"] else heute().isoformat()
     db().execute("UPDATE veranstaltung SET abgeschlossen = ? WHERE id = ?", (wert, vid))
+    if wert and v["ausflug_id"] and v["datum"] and v["datum"] <= wert:  # eingeplanter Ausflug, Termin ist vorbei
+        besuch_eintragen(v["ausflug_id"], v["datum"], "über die To-Do-Liste abgeschlossen")
     folge = folgetermin_anlegen(v) if wert else None
     db().commit()
     if folge:
@@ -1062,6 +1112,202 @@ def sendung(sid):
     return render_template("sendung.html", s=s, mails=mails)
 
 
+# ---------------------------------------------------------------- Ausflüge
+
+PAUSE_MONATE = 3        # nach einem Besuch so lange nicht vorschlagen
+ANZAHL_VORSCHLAEGE = 5
+KATEGORIEN = ["Tiere", "Natur & Draußen", "Spielen", "Café & Kuchen", "Museum & Entdecken", "Einkaufen", "Baden",
+              "Freizeitpark"]
+DAUER = {"kurz": "1–2 Std.", "halb": "halber Tag", "tag": "ganzer Tag"}
+WETTER = {"draussen": "draußen", "drinnen": "drinnen", "beides": "drinnen & draußen"}
+PARKEN = {"direkt": "direkt dran", "kurz": "kurzer Fußweg", "weit": "weiter Fußweg", "?": "?"}
+JA_NEIN = ("ja", "nein", "?")
+MONATE = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November",
+          "Dezember"]
+AUSFLUG_FELDER = ("name", "kategorie", "ort", "adresse", "fahrzeit", "dauer", "wetter", "hund", "karte", "parken",
+                  "parken_info", "kosten", "saison", "link", "notiz")
+AUSFLUG_SQL = """SELECT a.*, (SELECT MAX(b.datum) FROM besuch b WHERE b.ausflug_id = a.id) AS letzter,
+    (SELECT COUNT(*) FROM besuch b WHERE b.ausflug_id = a.id) AS besuche FROM ausflug a"""
+SAISON = re.compile(r"\s*(\d{1,2})\s*-\s*(\d{1,2})\s*")
+
+
+def in_saison(saison, monat):
+    """'4-10' = April bis Oktober, '11-2' über den Jahreswechsel, leer = ganzjährig."""
+    m = SAISON.fullmatch(saison or "")
+    if not m:
+        return True
+    von, bis = int(m[1]), int(m[2])
+    return von <= monat <= bis if von <= bis else (monat >= von or monat <= bis)
+
+
+@app.template_filter("saison")
+def saison_text(saison):
+    m = SAISON.fullmatch(saison or "")
+    if m and 1 <= int(m[1]) <= 12 and 1 <= int(m[2]) <= 12:
+        return f"{MONATE[int(m[1]) - 1]} bis {MONATE[int(m[2]) - 1]}"
+    return (saison or "").strip() or "ganzjährig"
+
+
+def wieder_ab(letzter):
+    """Ab wann ein besuchtes Ziel wieder vorgeschlagen wird."""
+    return plus_monate(date.fromisoformat(letzter), PAUSE_MONATE) if letzter else None
+
+
+def ausflug_status(a, tag=None):
+    """'' = wird vorgeschlagen, sonst 'aus', 'pause' (kürzlich da gewesen) oder 'saison' (gerade zu)."""
+    tag = tag or heute()
+    if a["aus"]:
+        return "aus"
+    ab = wieder_ab(a["letzter"])
+    if ab and ab > tag:
+        return "pause"
+    return "" if in_saison(a["saison"], tag.month) else "saison"
+
+
+def ausflug_filter(args):
+    return {"hund": bool(args.get("hund")), "drinnen": bool(args.get("drinnen")),
+            "dauer": args.get("dauer") if args.get("dauer") in DAUER else "",
+            "fahrzeit": args.get("fahrzeit", type=int) or 0}
+
+
+def vorschlaege(alle, f, runde):
+    """Bis zu fünf passende Ziele, möglichst aus verschiedenen Kategorien. Am selben Tag mit denselben Filtern
+    bleibt die Auswahl gleich; 'Andere Vorschläge' blättert weiter."""
+    tag = heute()
+    passend = [a for a in alle if not ausflug_status(a, tag)
+               and not (f["hund"] and a["hund"] == "nein")
+               and not (f["drinnen"] and a["wetter"] == "draussen")
+               and not (f["dauer"] and a["dauer"] != f["dauer"])
+               and not (f["fahrzeit"] and (a["fahrzeit"] or 999) > f["fahrzeit"])]
+    random.Random(tag.toordinal()).shuffle(passend)
+    erste, rest, gesehen = [], [], set()
+    for a in passend:
+        (rest if a["kategorie"] in gesehen else erste).append(a)
+        gesehen.add(a["kategorie"])
+    reihe = erste + rest
+    if len(reihe) <= ANZAHL_VORSCHLAEGE:
+        return reihe, len(reihe)
+    start = runde * ANZAHL_VORSCHLAEGE % len(reihe)  # jede Runde die nächsten fünf, am Ende von vorn
+    return (reihe + reihe)[start:start + ANZAHL_VORSCHLAEGE], len(reihe)
+
+
+def ausflug_oder_404(aid):
+    return db().execute(AUSFLUG_SQL + " WHERE a.id = ?", (aid,)).fetchone() or abort(404)
+
+
+def besuch_eintragen(aid, tag_, notiz=""):
+    """Besuch speichern – pro Ziel und Tag nur einmal."""
+    if db().execute("SELECT 1 FROM ausflug WHERE id = ?", (aid,)).fetchone() and not db().execute(
+            "SELECT 1 FROM besuch WHERE ausflug_id = ? AND datum = ?", (aid, tag_)).fetchone():
+        db().execute("INSERT INTO besuch (ausflug_id, datum, notiz) VALUES (?, ?, ?)", (aid, tag_, notiz))
+
+
+def ausflug_notiz(a):
+    """Das Wichtigste für unterwegs, als Notiz der eingeplanten Veranstaltung."""
+    teile = [a["adresse"] or a["ort"],
+             f"Parken: {PARKEN.get(a['parken'], '?')}" + (f" – {a['parken_info']}" if a["parken_info"] else ""),
+             f"Kartenzahlung: {a['karte']}" + ("" if a["karte"] == "ja" else " – Bargeld mitnehmen"),
+             f"Hund: {a['hund']}", a["kosten"], a["link"]]
+    return "\n".join(t for t in teile if t)
+
+
+@app.route("/ausfluege")
+def ausfluege():
+    f = ausflug_filter(request.args)
+    runde = request.args.get("runde", 0, type=int)
+    alle = db().execute(AUSFLUG_SQL).fetchall()
+    liste, passend = vorschlaege(alle, f, runde)
+    weiter = {k: v for k, v in request.args.items() if k != "runde"}
+    return render_template("ausfluege.html", liste=liste, passend=passend, f=f, runde=runde, weiter=weiter,
+                           gesamt=len(alle), pausiert=sum(1 for a in alle if ausflug_status(a) == "pause"))
+
+
+@app.route("/ausfluege/alle", methods=["GET", "POST"])
+def ausfluege_alle():
+    if request.method == "POST":
+        name = request.form.get("name", "").strip()
+        if name:
+            cur = db().execute("INSERT INTO ausflug (name, angelegt) VALUES (?, ?)", (name, heute().isoformat()))
+            db().commit()
+            return redirect(url_for("ausflug", aid=cur.lastrowid, neu=1))
+        return redirect(url_for("ausfluege_alle"))
+    gruppen = {}
+    for a in db().execute(AUSFLUG_SQL + " ORDER BY a.name COLLATE NOCASE").fetchall():
+        gruppen.setdefault(a["kategorie"] or "Sonstiges", []).append(a)
+    reihenfolge = sorted(gruppen, key=lambda k: (KATEGORIEN.index(k) if k in KATEGORIEN else 99, k))
+    return render_template("ausfluege_alle.html", gruppen=gruppen, reihenfolge=reihenfolge, status=ausflug_status,
+                           wieder_ab=wieder_ab)
+
+
+@app.route("/a/<int:aid>", methods=["GET", "POST"])
+def ausflug(aid):
+    a = ausflug_oder_404(aid)
+    if request.method == "POST":
+        if request.form.get("loeschen"):
+            db().execute("DELETE FROM ausflug WHERE id = ?", (aid,))
+            db().commit()
+            return redirect(url_for("ausfluege_alle"))
+        w = {feld: request.form.get(feld, "").strip() for feld in AUSFLUG_FELDER}
+        w["name"] = w["name"] or a["name"]
+        w["fahrzeit"] = int(w["fahrzeit"]) if w["fahrzeit"].isdigit() else None
+        for feld, erlaubt in (("dauer", ("", *DAUER)), ("wetter", ("", *WETTER)), ("hund", JA_NEIN),
+                              ("karte", JA_NEIN), ("parken", tuple(PARKEN))):
+            if w[feld] not in erlaubt:
+                w[feld] = a[feld]
+        if w["link"] and not w["link"].lower().startswith(("http://", "https://")):
+            w["link"] = "https://" + w["link"]
+        db().execute(f"UPDATE ausflug SET {', '.join(feld + ' = ?' for feld in AUSFLUG_FELDER)} WHERE id = ?",
+                     (*[w[feld] for feld in AUSFLUG_FELDER], aid))
+        db().commit()
+        return redirect(url_for("ausflug", aid=aid))
+    besuche = db().execute("SELECT * FROM besuch WHERE ausflug_id = ? ORDER BY datum DESC, id DESC", (aid,)).fetchall()
+    vorlagen = db().execute("SELECT * FROM vorlage ORDER BY name").fetchall()
+    return render_template("ausflug.html", a=a, besuche=besuche, vorlagen=vorlagen, status=ausflug_status(a),
+                           wieder=wieder_ab(a["letzter"]), heute=heute().isoformat(),
+                           besucht=request.args.get("besucht"), neu=request.args.get("neu"))
+
+
+@app.route("/a/<int:aid>/besuch", methods=["POST"])
+def besuch_dazu(aid):
+    ausflug_oder_404(aid)
+    tag_ = iso_datum(request.form.get("datum")) or heute().isoformat()
+    besuch_eintragen(aid, min(tag_, heute().isoformat()), request.form.get("notiz", "").strip())
+    db().commit()
+    return redirect(url_for("ausflug", aid=aid, besucht=1))
+
+
+@app.route("/b/<int:bid>/loeschen", methods=["POST"])
+def besuch_loeschen(bid):
+    b = db().execute("SELECT * FROM besuch WHERE id = ?", (bid,)).fetchone() or abort(404)
+    db().execute("DELETE FROM besuch WHERE id = ?", (bid,))
+    db().commit()
+    return redirect(url_for("ausflug", aid=b["ausflug_id"]) + "#besuche")
+
+
+@app.route("/a/<int:aid>/aus", methods=["POST"])
+def ausflug_aus(aid):
+    a = ausflug_oder_404(aid)
+    db().execute("UPDATE ausflug SET aus = ? WHERE id = ?", (0 if a["aus"] else 1, aid))
+    db().commit()
+    return redirect(url_for("ausflug", aid=aid))
+
+
+@app.route("/a/<int:aid>/einplanen", methods=["POST"])
+def einplanen(aid):
+    """Legt eine Veranstaltung an; wird sie nach dem Termin abgeschlossen, zählt das als Besuch."""
+    a = ausflug_oder_404(aid)
+    tag_ = iso_datum(request.form.get("datum"))
+    if not tag_:
+        return redirect(url_for("ausflug", aid=aid))
+    cur = db().execute("INSERT INTO veranstaltung (titel, notiz, angelegt, datum, ausflug_id) VALUES (?, ?, ?, ?, ?)",
+                       (f"Ausflug: {a['name']}", ausflug_notiz(a), heute().isoformat(), tag_, aid))
+    punkte_anlegen(cur.lastrowid, vorlage_punkte(request.form.get("vorlage", type=int)))
+    if a["karte"] != "ja":
+        punkte_anlegen(cur.lastrowid, [("Bargeld einstecken", [])])
+    db().commit()
+    return redirect(url_for("veranstaltung", vid=cur.lastrowid))
+
+
 # ---------------------------------------------------------------- Vorlagen fürs HTML
 
 TEMPLATES = {
@@ -1078,7 +1324,7 @@ TEMPLATES = {
 :root{--bg:#f4f4f1;--karte:#fff;--text:#1f2622;--grau:#6e7771;--akzent:#3d6b52;--warn:#b5542d;--linie:#e0e2dd}
 *{box-sizing:border-box}
 body{margin:0;font:16px/1.45 system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text)}
-header{display:flex;gap:1rem;align-items:baseline;padding:.8rem 1rem;background:var(--akzent);color:#fff}
+header{display:flex;flex-wrap:wrap;gap:.3rem 1rem;align-items:baseline;padding:.8rem 1rem;background:var(--akzent);color:#fff}
 header a{color:#fff;text-decoration:none}
 header strong{margin-right:auto}
 main{max-width:640px;margin:0 auto;padding:1rem}
@@ -1124,10 +1370,19 @@ input[type=date]{min-height:2.75rem}
 h1{font-size:1rem;color:var(--grau);font-weight:normal;margin:.2rem 0 .8rem}
 h2{margin:0 0 .3rem;font-size:1.15rem}
 p{margin:.3rem 0}
+.chips{display:flex;flex-wrap:wrap;gap:.3rem;margin:.45rem 0 .2rem}
+.chip{font-size:.8rem;padding:.12rem .5rem;border-radius:999px;background:#eef0ec;color:var(--text);white-space:nowrap}
+.chip.gut{background:#e1efe6;color:#2d5a41}
+.chip.schlecht{background:#f6e3da;color:#8a3d1d}
+.chip.offen{background:#f1f1ee;color:var(--grau)}
+label.check{display:inline-flex;align-items:center;gap:.4rem;margin:.2rem 1.2rem .4rem 0;color:var(--text);font-size:1rem}
+label.check input{width:auto;margin:0}
+.aktionen .knopf{flex:1;min-width:8rem;margin-top:0}
+.hinweis{border-color:var(--akzent);background:#eef5f0}
 </style>
 </head><body>
 {% block header %}<header><strong>To-Do</strong>
-<a href="{{ url_for('index') }}">Übersicht</a><a href="{{ url_for('sendungen') }}">Sendungen</a><a href="{{ url_for('vorlagen') }}">Vorlagen</a></header>{% endblock %}
+<a href="{{ url_for('index') }}">Übersicht</a><a href="{{ url_for('sendungen') }}">Sendungen</a><a href="{{ url_for('ausfluege') }}">Ausflüge</a><a href="{{ url_for('vorlagen') }}">Vorlagen</a></header>{% endblock %}
 <main>{% block inhalt %}{% endblock %}
 <p class="version">{{ version }}</p></main>
 <script>
@@ -1246,6 +1501,7 @@ document.getElementById("neu-von").addEventListener("change", e => {
   {% else %}<p class="dringend">Noch kein Datum – bitte unter „Bearbeiten“ eintragen.</p>{% endif %}
   {% if v.abgeschlossen %}<p class="meta">Abgeschlossen am {{ v.abgeschlossen|datum }}</p>{% endif %}
   {% if v.notiz %}<p class="notiz">{{ v.notiz }}</p>{% endif %}
+  {% if v.ausflug_id %}<p class="klein" style="margin-top:.4rem"><a href="{{ url_for('ausflug', aid=v.ausflug_id) }}" style="color:var(--akzent)">Zum Ausflugsziel ›</a> Nach dem Termin abschließen = Besuch wird eingetragen.</p>{% endif %}
 </div>
 
 <div class="karte">
@@ -1499,6 +1755,185 @@ document.getElementById("datum").addEventListener("change", e => {
 </div>
 {% endblock %}""",
 
+"ausflug_chips.html": """{% macro ampel(w) %}{{ {'ja': 'gut', 'nein': 'schlecht'}.get(w, 'offen') }}{% endmacro %}
+{% macro chips(a) %}
+<div class="chips">
+  <span class="chip {{ '' if a.fahrzeit else 'offen' }}">{{ a.fahrzeit ~ ' Min.' if a.fahrzeit else 'Fahrzeit ?' }}</span>
+  {% if a.dauer %}<span class="chip">{{ dauer[a.dauer] }}</span>{% endif %}
+  {% if a.wetter %}<span class="chip">{{ wetter[a.wetter] }}</span>{% endif %}
+  <span class="chip {{ ampel(a.karte) }}">Karte: {{ a.karte }}</span>
+  <span class="chip {{ {'direkt': 'gut', 'kurz': 'gut', 'weit': 'schlecht'}.get(a.parken, 'offen') }}">Parken: {{ parken.get(a.parken, '?') }}</span>
+  <span class="chip {{ ampel(a.hund) }}">Hund: {{ a.hund }}</span>
+</div>
+{% endmacro %}
+{% macro route(a) %}https://www.google.com/maps/search/?api=1&query={{ (a.name ~ ', ' ~ (a.adresse or a.ort))|urlencode }}{% endmacro %}""",
+
+"ausfluege.html": """{% extends "base.html" %}
+{% from "ausflug_chips.html" import chips, route with context %}
+{% block titel %}Ausflüge{% endblock %}
+{% block inhalt %}
+<form class="karte" method="get">
+  <div class="kopf"><h2>Ausflüge</h2><a href="{{ url_for('ausfluege_alle') }}">Alle Ziele ({{ gesamt }}) ›</a></div>
+  <div style="margin-top:.4rem">
+    <label class="check"><input type="checkbox" name="hund" value="1" {{ 'checked' if f.hund }} onchange="this.form.submit()"> Hund kommt mit</label>
+    <label class="check"><input type="checkbox" name="drinnen" value="1" {{ 'checked' if f.drinnen }} onchange="this.form.submit()"> Schlechtwetter</label>
+  </div>
+  <div class="zeile">
+    <select name="dauer" aria-label="Dauer" onchange="this.form.submit()">
+      <option value="">jede Dauer</option>
+      {% for k, t in dauer.items() %}<option value="{{ k }}" {{ 'selected' if f.dauer == k }}>{{ t }}</option>{% endfor %}
+    </select>
+    <select name="fahrzeit" aria-label="Fahrzeit" onchange="this.form.submit()">
+      <option value="">bis 1 Std. Fahrt</option>
+      {% for m in (15, 30, 45) %}<option value="{{ m }}" {{ 'selected' if f.fahrzeit == m }}>bis {{ m }} Min.</option>{% endfor %}
+    </select>
+  </div>
+  <noscript><button>Filtern</button></noscript>
+</form>
+
+{% for a in liste %}
+<div class="karte">
+  <div class="kopf"><h2><a href="{{ url_for('ausflug', aid=a.id) }}" style="color:inherit;text-decoration:none">{{ a.name }}</a></h2><span class="meta">{{ a.kategorie }}</span></div>
+  <p class="meta" style="white-space:normal">{{ a.ort }} · {{ 'zuletzt ' ~ (a.letzter|datum) if a.letzter else 'noch nie da gewesen' }}</p>
+  {{ chips(a) }}
+  {% if a.parken_info %}<p class="klein">Parken: {{ a.parken_info }}</p>{% endif %}
+  {% if a.notiz %}<p class="notiz">{{ a.notiz }}</p>{% endif %}
+  <div class="aktionen" style="margin-top:.7rem">
+    <a class="knopf zweit" href="{{ route(a) }}" target="_blank" rel="noopener noreferrer">Route</a>
+    <form method="post" action="{{ url_for('besuch_dazu', aid=a.id) }}" data-frage="Heute bei „{{ a.name }}“ gewesen? Dann wird es {{ pause_monate }} Monate nicht vorgeschlagen.">
+      <button>Waren wir heute</button></form>
+  </div>
+</div>
+{% else %}
+<div class="karte"><p class="leer">Nichts passt gerade zu den Filtern{% if pausiert %} ({{ pausiert }} Ziele pausieren nach einem Besuch){% endif %}.</p></div>
+{% endfor %}
+{% if passend > liste|length %}<a class="knopf zweit" href="{{ url_for('ausfluege', runde=runde + 1, **weiter) }}">Andere Vorschläge</a>{% endif %}
+<p class="klein" style="margin-top:.8rem">{{ passend }} von {{ gesamt }} Zielen passen gerade{% if pausiert %}, {{ pausiert }} pausieren nach einem Besuch{% endif %}. Fahrzeiten ab Gernsheim, geschätzt. „?“ = noch nicht bekannt – nach dem Besuch eintragen.</p>
+{% endblock %}""",
+
+"ausfluege_alle.html": """{% extends "base.html" %}
+{% block titel %}Alle Ausflugsziele{% endblock %}
+{% block inhalt %}
+<h1><a href="{{ url_for('ausfluege') }}" style="color:inherit">‹ Vorschläge</a></h1>
+<form class="karte" method="post">
+  <label for="name" style="margin-top:0">Neues Ausflugsziel</label>
+  <div class="zeile"><input id="name" name="name" placeholder="z. B. Eiscafé am Rhein" required><button>Anlegen</button></div>
+</form>
+{% for k in reihenfolge %}
+<div class="karte">
+  <h2>{{ k }}</h2>
+  <ul class="liste">
+  {% for a in gruppen[k] %}{% set st = status(a) %}
+    <li><a class="text" href="{{ url_for('ausflug', aid=a.id) }}"><span class="t" style="{{ 'color:var(--grau)' if st }}">{{ a.name }}</span>
+      <span class="klein">{{ a.ort }}{% if a.fahrzeit %} · {{ a.fahrzeit }} Min.{% endif %} · Karte {{ a.karte }} · Parken {{ parken.get(a.parken, '?') }} · Hund {{ a.hund }}
+        {%- if st == 'pause' %} · Pause bis {{ wieder_ab(a.letzter).isoformat()|datum }}{% elif st == 'saison' %} · {{ a.saison|saison }}{% elif st == 'aus' %} · wird nicht vorgeschlagen{% endif %}</span></a>
+      {% if a.letzter %}<span class="meta">{{ a.letzter|datum }}</span>{% endif %}</li>
+  {% endfor %}
+  </ul>
+</div>
+{% endfor %}
+{% endblock %}""",
+
+"ausflug.html": """{% extends "base.html" %}
+{% from "ausflug_chips.html" import chips, route with context %}
+{% block titel %}{{ a.name }}{% endblock %}
+{% block inhalt %}
+<h1><a href="{{ url_for('ausfluege') }}" style="color:inherit">‹ Ausflüge</a></h1>
+{% if besucht and wieder %}<div class="karte hinweis"><p>Besuch eingetragen – {{ a.name }} wird bis {{ wieder.isoformat()|tag }} nicht vorgeschlagen.</p>
+  <p class="klein">Wenn ihr gerade dran denkt: Kartenzahlung und Parken unten unter „Angaben bearbeiten“ korrigieren.</p></div>{% endif %}
+<div class="karte">
+  <div class="kopf"><h2>{{ a.name }}</h2><span class="meta">{{ a.kategorie }}</span></div>
+  <p class="meta" style="white-space:normal">{{ a.adresse or a.ort }}</p>
+  {{ chips(a) }}
+  {% if a.parken_info %}<p class="klein">Parken: {{ a.parken_info }}</p>{% endif %}
+  {% if a.kosten %}<p class="klein">Kosten: {{ a.kosten }}</p>{% endif %}
+  {% if a.saison %}<p class="klein">Saison: {{ a.saison|saison }}</p>{% endif %}
+  {% if a.notiz %}<p class="notiz">{{ a.notiz }}</p>{% endif %}
+  {% if status == 'pause' %}<p class="meta" style="margin-top:.4rem">Wird erst ab {{ wieder.isoformat()|tag }} wieder vorgeschlagen.</p>
+  {% elif status == 'saison' %}<p class="meta" style="margin-top:.4rem">Gerade keine Saison – wird wieder vorgeschlagen, wenn offen.</p>
+  {% elif status == 'aus' %}<p class="dringend" style="margin-top:.4rem">Wird nicht mehr vorgeschlagen.</p>{% endif %}
+  <div class="aktionen" style="margin-top:.7rem">
+    <a class="knopf zweit" href="{{ route(a) }}" target="_blank" rel="noopener noreferrer">Route</a>
+    {% if a.link %}<a class="knopf zweit" href="{{ a.link }}" target="_blank" rel="noopener noreferrer">Website</a>{% endif %}
+  </div>
+</div>
+
+<div class="karte" id="besuche">
+  <h2>Besuche</h2>
+  {% if besuche %}
+  <ul class="liste">
+  {% for b in besuche %}
+    <li><span class="text"><span class="t">{{ b.datum|tag }}</span>{% if b.notiz %}<span class="klein">{{ b.notiz }}</span>{% endif %}</span>
+      <form method="post" action="{{ url_for('besuch_loeschen', bid=b.id) }}" data-frage="Besuch vom {{ b.datum|datum }} löschen?" style="margin:0">
+        <button class="warn" style="margin:0;width:auto;padding:.2rem .7rem" aria-label="Besuch löschen">×</button></form></li>
+  {% endfor %}
+  </ul>
+  {% else %}<p class="leer">Noch nicht da gewesen.</p>{% endif %}
+  <form method="post" action="{{ url_for('besuch_dazu', aid=a.id) }}" style="margin-top:.6rem">
+    <label for="b-datum">Waren wir am</label>
+    <input id="b-datum" type="date" name="datum" value="{{ heute }}" max="{{ heute }}">
+    <input name="notiz" placeholder="Wie war's? (optional)" aria-label="Notiz zum Besuch" style="margin-top:.5rem">
+    <button>Besuch eintragen</button>
+  </form>
+</div>
+
+<form class="karte" method="post" action="{{ url_for('einplanen', aid=a.id) }}">
+  <label for="e-datum" style="margin-top:0">Einplanen – legt eine Veranstaltung mit Adresse, Parken und Kartenzahlung an</label>
+  <div class="zeile">
+    <input id="e-datum" type="date" name="datum" min="{{ heute }}" required>
+    <select name="vorlage" aria-label="Vorlage">
+      <option value="">ohne Vorlage</option>
+      {% for t in vorlagen %}<option value="{{ t.id }}" {{ 'selected' if t.name == 'Ausflug' }}>{{ t.name }}</option>{% endfor %}
+    </select>
+  </div>
+  <p class="klein">{{ '„Bargeld einstecken“ kommt automatisch dazu. ' if a.karte != 'ja' }}Nach dem Termin abschließen = Besuch wird eingetragen.</p>
+  <button class="zweit">Einplanen</button>
+</form>
+
+<details class="karte" {{ 'open' if neu }}>
+  <summary>Angaben bearbeiten</summary>
+  <form method="post">
+    <label for="f-name">Name</label><input id="f-name" name="name" value="{{ a.name }}" required>
+    <div class="zeile">
+      <div><label for="f-kat">Art</label><select id="f-kat" name="kategorie">
+        {% for k in kategorien %}<option {{ 'selected' if a.kategorie == k }}>{{ k }}</option>{% endfor %}
+        {% if a.kategorie and a.kategorie not in kategorien %}<option selected>{{ a.kategorie }}</option>{% endif %}
+      </select></div>
+      <div><label for="f-ort">Ort</label><input id="f-ort" name="ort" value="{{ a.ort }}"></div>
+    </div>
+    <label for="f-adresse">Adresse (für die Route)</label><input id="f-adresse" name="adresse" value="{{ a.adresse }}">
+    <div class="zeile">
+      <div><label for="f-fahrzeit">Fahrzeit (Min.)</label><input id="f-fahrzeit" name="fahrzeit" type="number" min="0" inputmode="numeric" value="{{ a.fahrzeit or '' }}"></div>
+      <div><label for="f-dauer">Dauer</label><select id="f-dauer" name="dauer"><option value="">?</option>
+        {% for k, t in dauer.items() %}<option value="{{ k }}" {{ 'selected' if a.dauer == k }}>{{ t }}</option>{% endfor %}</select></div>
+    </div>
+    <div class="zeile">
+      <div><label for="f-karte">Kartenzahlung</label><select id="f-karte" name="karte">
+        {% for k in ('ja', 'nein', '?') %}<option value="{{ k }}" {{ 'selected' if a.karte == k }}>{{ k }}</option>{% endfor %}</select></div>
+      <div><label for="f-hund">Hund erlaubt</label><select id="f-hund" name="hund">
+        {% for k in ('ja', 'nein', '?') %}<option value="{{ k }}" {{ 'selected' if a.hund == k }}>{{ k }}</option>{% endfor %}</select></div>
+    </div>
+    <div class="zeile">
+      <div><label for="f-parken">Parken</label><select id="f-parken" name="parken">
+        {% for k, t in parken.items() %}<option value="{{ k }}" {{ 'selected' if a.parken == k }}>{{ t }}</option>{% endfor %}</select></div>
+      <div><label for="f-wetter">Drinnen/draußen</label><select id="f-wetter" name="wetter"><option value="">?</option>
+        {% for k, t in wetter.items() %}<option value="{{ k }}" {{ 'selected' if a.wetter == k }}>{{ t }}</option>{% endfor %}</select></div>
+    </div>
+    <label for="f-parken-info">Parken – Details</label><input id="f-parken-info" name="parken_info" value="{{ a.parken_info }}" placeholder="z. B. Parkhaus, kostenlos, Automat nur Münzen">
+    <label for="f-kosten">Kosten</label><input id="f-kosten" name="kosten" value="{{ a.kosten }}" placeholder="z. B. Erw. 10 €, Kind frei">
+    <label for="f-saison">Saison (Monate, leer = ganzjährig)</label><input id="f-saison" name="saison" value="{{ a.saison }}" placeholder="z. B. 4-10 für April bis Oktober">
+    <label for="f-link">Website</label><input id="f-link" name="link" value="{{ a.link }}" inputmode="url" autocomplete="off">
+    <label for="f-notiz">Notiz</label><textarea id="f-notiz" name="notiz">{{ a.notiz }}</textarea>
+    <button>Speichern</button>
+  </form>
+</details>
+
+<div class="aktionen">
+  <form method="post" action="{{ url_for('ausflug_aus', aid=a.id) }}"><button class="zweit">{{ 'Wieder vorschlagen' if a.aus else 'Nicht mehr vorschlagen' }}</button></form>
+  <form method="post" data-frage="„{{ a.name }}“ mit allen Besuchen löschen?"><button class="warn" name="loeschen" value="1">Löschen</button></form>
+</div>
+{% endblock %}""",
+
 "vorlagen.html": """{% extends "base.html" %}
 {% block inhalt %}
 <div class="karte">
@@ -1594,6 +2029,11 @@ def erinnern():
                 db().commit()
                 gesendet += 1
     print(f"{gesendet} Erinnerung(en) gesendet.")
+
+
+# Datenbank anlegen bzw. ergänzen – erst hier, wenn alle Konstanten bekannt sind
+with app.app_context():
+    einrichten(db())
 
 
 if __name__ == "__main__":

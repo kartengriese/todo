@@ -4,6 +4,8 @@ Veranstaltungen mit Datum, Vorfristen und ihren To-Dos (Unterkunft, Geschenk, �
 
 Zweiter Reiter **Sendungen**: liest stündlich neue Mails im Postfach (IMAP, nur lesen) und merkt sich ab 10.12.2026 (`MAIL_AB` in `/etc/todo.env`) bei Versandmails Shop, Datum und den Tracking-Link. Weitere Mails zum selben Paket (kommt morgen, kommt heute, Packstation, verzögert, zugestellt) werden über die Sendungsnummer zugeordnet – bei Shop-Mails ohne Nummer über den Absender, wenn von dort genau eine Sendung offen ist – und setzen den Status; der Verlauf steht auf der Detailseite. Antippen öffnet die Sendungsverfolgung, Haken = angekommen (bei „Zugestellt“ automatisch). Falsche Treffer: löschen oder Absender ignorieren.
 
+Dritter Reiter **Ausflüge**: Ziele für Ausflüge mit Kind (und ggf. Hund) im Umkreis von etwa einer Stunde um Gernsheim. Zeigt täglich 5 Vorschläge aus verschiedenen Kategorien, filterbar nach Hund, Schlechtwetter, Dauer und Fahrzeit; „Andere Vorschläge“ blättert weiter. Je Ziel: Kartenzahlung, Parken (wie nah, Details), Hund erlaubt, Kosten, Saison, Route in Google Maps. „Waren wir heute“ trägt einen Besuch ein – danach wird das Ziel 3 Monate nicht vorgeschlagen (`PAUSE_MONATE`). Ziele außerhalb ihrer Saison (z. B. Freizeitparks 4–10) werden ebenfalls ausgeblendet. „Einplanen“ legt eine Veranstaltung mit Adresse, Parken und Kartenzahlung an (bei unbekannter oder fehlender Kartenzahlung zusätzlich das To-Do „Bargeld einstecken“); wird sie nach dem Termin abgeschlossen, zählt das als Besuch. Die Startliste steht in `ausfluege_start.json` und wird nur beim ersten Start eingelesen – „?“ heißt noch unbekannt.
+
 Eine Flask-Datei (`todo.py`), Daten in SQLite.
 
 ## Server
