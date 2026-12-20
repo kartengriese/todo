@@ -169,6 +169,7 @@ CREATE TABLE IF NOT EXISTS ausflug (
     link        TEXT NOT NULL DEFAULT '',
     notiz       TEXT NOT NULL DEFAULT '',
     aus         INTEGER NOT NULL DEFAULT 0,
+    gemerkt     INTEGER NOT NULL DEFAULT 0,
     angelegt    TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS besuch (
@@ -220,6 +221,7 @@ def einrichten(conn):
         spalte_ergaenzen(conn, "veranstaltung", spalte, art)
     for spalte in ("status", "status_zeit"):
         spalte_ergaenzen(conn, "sendung", spalte, "TEXT")
+    spalte_ergaenzen(conn, "ausflug", "gemerkt", "INTEGER NOT NULL DEFAULT 0")
     conn.executescript(SCHEMA)
     if neu:  # nur beim allerersten Start: Beispiel-Vorlagen
         conn.executemany("INSERT INTO vorlage (name, punkte) VALUES (?, ?)", [
@@ -1322,6 +1324,7 @@ def besuch_eintragen(aid, tag_, notiz=""):
     if db().execute("SELECT 1 FROM ausflug WHERE id = ?", (aid,)).fetchone() and not db().execute(
             "SELECT 1 FROM besuch WHERE ausflug_id = ? AND datum = ?", (aid, tag_)).fetchone():
         db().execute("INSERT INTO besuch (ausflug_id, datum, notiz) VALUES (?, ?, ?)", (aid, tag_, notiz))
+        db().execute("UPDATE ausflug SET gemerkt = 0 WHERE id = ?", (aid,))  # waren wir -> von der Merkliste
 
 
 def ausflug_notiz(a):
@@ -1340,7 +1343,9 @@ def ausfluege():
     alle = db().execute(AUSFLUG_SQL).fetchall()
     liste, passend = vorschlaege(alle, f, runde)
     weiter = {k: v for k, v in request.args.items() if k != "runde"}
+    merkliste = sorted((a for a in alle if a["gemerkt"]), key=lambda a: a["name"].casefold())
     return render_template("ausfluege.html", liste=liste, passend=passend, f=f, runde=runde, weiter=weiter,
+                           merkliste=merkliste, status=ausflug_status,
                            gesamt=len(alle), pausiert=sum(1 for a in alle if ausflug_status(a) == "pause"))
 
 
@@ -1404,6 +1409,15 @@ def besuch_loeschen(bid):
     db().execute("DELETE FROM besuch WHERE id = ?", (bid,))
     db().commit()
     return redirect(url_for("ausflug", aid=b["ausflug_id"]) + "#besuche")
+
+
+@app.route("/a/<int:aid>/merken", methods=["POST"])
+def ausflug_merken(aid):
+    a = ausflug_oder_404(aid)
+    db().execute("UPDATE ausflug SET gemerkt = ? WHERE id = ?", (0 if a["gemerkt"] else 1, aid))
+    db().commit()
+    ziel = request.form.get("zurueck", "")
+    return redirect(ziel if ziel.startswith("/") and not ziel.startswith("//") else url_for("ausflug", aid=aid))
 
 
 @app.route("/a/<int:aid>/aus", methods=["POST"])
@@ -1501,6 +1515,7 @@ label.check{display:inline-flex;align-items:center;gap:.4rem;margin:.2rem 1.2rem
 label.check input{width:auto;margin:0}
 .aktionen .knopf{flex:1;min-width:8rem;margin-top:0}
 .hinweis{border-color:var(--akzent);background:#eef5f0}
+button.mini{width:auto;margin:0;padding:.2rem .7rem;font-size:.85rem;display:inline-block}
 </style>
 </head><body>
 {% block header %}<header><strong>To-Do</strong>
@@ -1889,12 +1904,14 @@ document.getElementById("datum").addEventListener("change", e => {
   <span class="chip {{ ampel(a.hund) }}">Hund: {{ a.hund }}</span>
 </div>
 {% endmacro %}
+{% macro merken(a, zurueck) %}<form method="post" action="{{ url_for('ausflug_merken', aid=a.id) }}" style="margin:0;flex:none">
+  <input type="hidden" name="zurueck" value="{{ zurueck }}"><button class="mini {{ '' if a.gemerkt else 'zweit' }}">{{ 'Gemerkt' if a.gemerkt else 'Merken' }}</button></form>{% endmacro %}
 {% macro ziel(a) %}{{ (a.name ~ ', ' ~ (a.adresse or a.ort))|urlencode }}{% endmacro %}
 {% macro google(a) %}https://www.google.com/maps/search/?api=1&query={{ ziel(a) }}{% endmacro %}
 {% macro route(a) %}https://www.google.com/maps/dir/?api=1&destination={{ ziel(a) }}{% endmacro %}""",
 
 "ausfluege.html": """{% extends "base.html" %}
-{% from "ausflug_chips.html" import chips, route, google with context %}
+{% from "ausflug_chips.html" import chips, route, google, merken with context %}
 {% block titel %}Ausflüge{% endblock %}
 {% block inhalt %}
 <form class="karte" method="get">
@@ -1916,10 +1933,24 @@ document.getElementById("datum").addEventListener("change", e => {
   <noscript><button>Filtern</button></noscript>
 </form>
 
+{% if merkliste %}
+<div class="karte">
+  <h2>Merkliste</h2>
+  <ul class="liste">
+  {% for a in merkliste %}{% set st = status(a) %}
+    <li><a class="text" href="{{ url_for('ausflug', aid=a.id) }}"><span class="t">{{ a.name }}</span>
+      <span class="klein">{{ a.ort }}{% if a.fahrzeit %} · {{ a.fahrzeit }} Min.{% endif %} · Karte {{ a.karte }} · Hund {{ a.hund }}
+        {%- if st == 'saison' %} · gerade keine Saison{% elif st == 'pause' %} · kürzlich da gewesen{% endif %}</span></a>
+      {{ merken(a, request.full_path) }}</li>
+  {% endfor %}
+  </ul>
+</div>
+{% endif %}
+
 {% for a in liste %}
 <div class="karte">
-  <div class="kopf"><h2><a href="{{ url_for('ausflug', aid=a.id) }}" style="color:inherit;text-decoration:none">{{ a.name }}</a></h2><span class="meta">{{ a.kategorie }}</span></div>
-  <p class="meta" style="white-space:normal">{{ a.ort }} · {{ 'zuletzt ' ~ (a.letzter|datum) if a.letzter else 'noch nie da gewesen' }} · <a href="{{ google(a) }}" target="_blank" rel="noopener noreferrer" style="color:var(--akzent)">Google-Eintrag</a></p>
+  <div class="kopf"><h2><a href="{{ url_for('ausflug', aid=a.id) }}" style="color:inherit;text-decoration:none">{{ a.name }}</a></h2>{{ merken(a, request.full_path) }}</div>
+  <p class="meta" style="white-space:normal">{{ a.kategorie }} · {{ a.ort }} · {{ 'zuletzt ' ~ (a.letzter|datum) if a.letzter else 'noch nie da gewesen' }} · <a href="{{ google(a) }}" target="_blank" rel="noopener noreferrer" style="color:var(--akzent)">Google-Eintrag</a></p>
   {{ chips(a) }}
   {% if a.parken_info %}<p class="klein">Parken: {{ a.parken_info }}</p>{% endif %}
   {% if a.notiz %}<p class="notiz">{{ a.notiz }}</p>{% endif %}
@@ -1950,7 +1981,7 @@ document.getElementById("datum").addEventListener("change", e => {
   <ul class="liste">
   {% for a in gruppen[k] %}{% set st = status(a) %}
     <li><a class="text" href="{{ url_for('ausflug', aid=a.id) }}"><span class="t" style="{{ 'color:var(--grau)' if st }}">{{ a.name }}</span>
-      <span class="klein">{{ a.ort }}{% if a.fahrzeit %} · {{ a.fahrzeit }} Min.{% endif %} · Karte {{ a.karte }} · Parken {{ parken.get(a.parken, '?') }} · Hund {{ a.hund }}
+      <span class="klein">{{ a.ort }}{% if a.fahrzeit %} · {{ a.fahrzeit }} Min.{% endif %} · Karte {{ a.karte }} · Parken {{ parken.get(a.parken, '?') }} · Hund {{ a.hund }}{% if a.gemerkt %} · gemerkt{% endif %}
         {%- if st == 'pause' %} · Pause bis {{ wieder_ab(a.letzter).isoformat()|datum }}{% elif st == 'saison' %} · {{ a.saison|saison }}{% elif st == 'aus' %} · wird nicht vorgeschlagen{% endif %}</span></a>
       {% if a.letzter %}<span class="meta">{{ a.letzter|datum }}</span>{% endif %}</li>
   {% endfor %}
@@ -1960,15 +1991,15 @@ document.getElementById("datum").addEventListener("change", e => {
 {% endblock %}""",
 
 "ausflug.html": """{% extends "base.html" %}
-{% from "ausflug_chips.html" import chips, route, google with context %}
+{% from "ausflug_chips.html" import chips, route, google, merken with context %}
 {% block titel %}{{ a.name }}{% endblock %}
 {% block inhalt %}
 <h1><a href="{{ url_for('ausfluege') }}" style="color:inherit">‹ Ausflüge</a></h1>
 {% if besucht and wieder %}<div class="karte hinweis"><p>Besuch eingetragen – {{ a.name }} wird bis {{ wieder.isoformat()|tag }} nicht vorgeschlagen.</p>
   <p class="klein">Wenn ihr gerade dran denkt: Kartenzahlung und Parken unten unter „Angaben bearbeiten“ korrigieren.</p></div>{% endif %}
 <div class="karte">
-  <div class="kopf"><h2>{{ a.name }}</h2><span class="meta">{{ a.kategorie }}</span></div>
-  <p class="meta" style="white-space:normal">{{ a.adresse or a.ort }}</p>
+  <div class="kopf"><h2>{{ a.name }}</h2>{{ merken(a, request.path) }}</div>
+  <p class="meta" style="white-space:normal">{{ a.kategorie }} · {{ a.adresse or a.ort }}</p>
   {{ chips(a) }}
   {% if a.parken_info %}<p class="klein">Parken: {{ a.parken_info }}</p>{% endif %}
   {% if a.kosten %}<p class="klein">Kosten: {{ a.kosten }}</p>{% endif %}
