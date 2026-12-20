@@ -307,6 +307,39 @@ def pi_projekte_einspielen(conn):
                     conn.execute("INSERT INTO notiz (veranstaltung_id, text, angelegt) VALUES (?, ?, ?)",
                                  (vid, text, tag_))
         conn.execute("INSERT INTO stand (schluessel, wert) VALUES ('pi_start', ?)", (tag_,))
+        neu_installiert = True
+    else:
+        neu_installiert = False
+    conn.commit()
+    pi_nachtraege_einspielen(conn, neu_installiert)
+
+
+# Ergänzungen für Pi-Projekte, die nach dem ersten Einlesen dazukamen. Jeder Eintrag wird genau einmal
+# übernommen (gemerkt in 'stand'); bei einer neuen Installation stehen sie schon in der Startliste.
+PI_NACHTRAEGE = {
+    "pool-roboter-2026-12-20": ("Pool-Automatik", 'Poolroboter Dolphin E25: Automatikmodus am Netzteil testen\n- Timer-Taste 10 Sekunden halten, dann Ein-Taste drücken, dann Stecker ziehen\n- Stecker wieder einstecken (evtl. zweimal) – läuft der Roboter von selbst los?\n- Wenn ja: Netzteil an eigene Shelly-Außensteckdose, Pi schaltet nach Zeitplan\nPoolroboter Dolphin E25: Falls kein Automatikmodus – SwitchBot Bot auf die Ein-Taste\n- SwitchBot Bot kaufen und vor die Ein-Taste am Netzteil kleben\n- ESP32 mit ESPHome als Bluetooth-Proxy in die Nähe des Netzteils\n- In Home Assistant über die SwitchBot-Integration einbinden', ['Poolroboter (Chat 20.12.): Der Dolphin E25 hat weder WLAN noch Bluetooth, am Netzteil gibt es nur Ein/Aus und den Wochentimer (1 = täglich, 2 = jeden zweiten Tag, 3 = dreimal pro Woche, endet nach 7 Tagen). Ob der versteckte Automatikmodus (startet bei Strom an) beim E25 geht, ist nicht belegt – bestätigt nur für E20, E30, S200. Im Automatikmodus läuft kein Wochentimer, die Steckdose muss zwischen zwei Läufen aus sein. Zuerst den kostenlosen Test am Netzteil machen, erst dann SwitchBot.']),
+}
+
+
+def pi_nachtraege_einspielen(conn, neu_installiert):
+    conn.execute("BEGIN IMMEDIATE")
+    zeile = conn.execute("SELECT wert FROM stand WHERE schluessel = 'pi_nachtraege'").fetchone()
+    erledigt = set(json.loads(zeile[0])) if zeile else set()
+    for schluessel, (titel, punkte, notizen) in PI_NACHTRAEGE.items():
+        if schluessel in erledigt:
+            continue
+        erledigt.add(schluessel)
+        if neu_installiert:
+            continue
+        v = conn.execute("SELECT id FROM veranstaltung WHERE bereich = 'pi' AND titel = ?", (titel,)).fetchone()
+        if not v:
+            continue  # Projekt gelöscht oder umbenannt
+        punkte_anlegen(v["id"], gliedern(punkte))
+        for text in notizen:
+            conn.execute("INSERT INTO notiz (veranstaltung_id, text, angelegt) VALUES (?, ?, ?)",
+                         (v["id"], text, heute().isoformat()))
+    conn.execute("INSERT INTO stand (schluessel, wert) VALUES ('pi_nachtraege', ?) "
+                 "ON CONFLICT(schluessel) DO UPDATE SET wert = excluded.wert", (json.dumps(sorted(erledigt)),))
     conn.commit()
 
 
