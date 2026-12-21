@@ -1873,7 +1873,7 @@ def staedte_holen():
             if not angaben.get("seite") and alt.get("seite"):
                 angaben["seite"] = alt["seite"]
             # nichts gelesen, obwohl es früher ging: wohl eine Störung – bisherige Termine stehen lassen
-            if liste or (liste is not None and not angaben.get("fehler")):
+            if liste or (liste is not None and angaben.get("fehler") in (None, "keine passenden Termine")):
                 events_speichern(f"Stadt {name}", liste)
             stand[name] = angaben
             stand_setzen("staedte_status", json.dumps(stand, ensure_ascii=False))

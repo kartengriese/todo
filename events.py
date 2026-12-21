@@ -149,7 +149,12 @@ def ort_im_titel(titel):
 # ---------------------------------------------------------------- Einordnen
 
 _NIE = re.compile(r"wochenmarkt|abgesagt|verlegt:|vorverkauf|tribute|jugendtreff|gamingclub|ü ?30|ue30|ü ?50|disco\b|"
-                  r"gottesdienst|gedenk|krimidinner|braukurs", re.I)
+                  r"gottesdienst|gedenk|krimidinner|mordsdinner|braukurs|tauschregal|jobbörse|berufsmesse|ausbildungsmesse|blutspende|"
+                  r"lebensmittelmarkt|weihnachtspause|trennung|senior|freizeit\b|yoga|kinderbetreuung|kinderkirche|christmette|"
+                  r"(?<!kinder)(?<!kinder- und jugend)(?<!jugend)sitzung(?!.*kinder)|(sammel|sammeln|sammlung).{0,40}(baum|bäume)|"
+                  r"(baum|bäume).{0,3}\s?(sammel|sammlung|abhol)|jugendfeuerwehr|brunch|dinner|menü|selbsthilfe|"
+                  r"(h-moll|kfd|heilige|hl\.|latein\w*|krönungs|abend)[- ]?messe|kommunion|kreuzweg|segnung|segen\b|hochamt|kurs\b|"
+                  r"mitgliederversammlung|babymassage|krabbelgruppe|spielkreis", re.I)
 _KULTUR = re.compile(r"konzert|kabarett|comedy|lesung|vortrag|weinprobe|verkostung|tasting|vernissage|führung|"
                      r"rundgang|spaziergang|stadtrundfahrt|ausstellung|sinfonie|orchester|oratorium|big[- ]band|party\b|"
                      r"stammtisch|workshop|seminar|walk\b|turnier|fußballcamp|gesundheitstag", re.I)
@@ -171,7 +176,7 @@ def alter(titel):
     """Mindestalter aus '(7+)', '(6-12 Jahre)', 'ab 8 Jahren'; None = nicht angegeben."""
     if re.search(r"monate", titel, re.I):
         return 0
-    m = re.search(r"\((\d{1,2})\s*\+\)|(\d{1,2})\s*[-–]\s*\d{1,2}\s*jahre|\bab\s+(\d{1,2})\s*jahre", titel, re.I)
+    m = re.search(r"\((\d{1,2})\s*\+\)|(\d{1,2})\s*(?:[-–]|bis)\s*\d{1,2}\s*jahre|\bab\s+(\d{1,2})\s*jahre", titel, re.I)
     return int(next(g for g in m.groups() if g)) if m else None
 
 
@@ -523,14 +528,16 @@ def einsammeln(name, holen, heute):
     return list(liste.values())
 
 
-_FUELL = {"der", "die", "das", "in", "im", "am", "auf", "und", "mit", "von", "zu", "rund", "ums", "um", "kind", "markt"}
+_FUELL = {"grosser", "grosse", "grosses", "traditioneller", "traditionelles", "traditionelle", "bunter", "in", "durch", "der", "die", "das", "in", "im", "am", "auf", "und", "mit", "von", "zu", "rund", "ums", "um", "kind", "markt"}
 
 
 def gleiche(a, b):
     """Dieselbe Veranstaltung aus zwei Quellen? Gleicher Ort, Zeitraum überschneidet sich, Titel ähnlich."""
     if norm(a["ort"]) != norm(b["ort"]) or a["datum"] > (b["bis"] or b["datum"]) or b["datum"] > (a["bis"] or a["datum"]):
         return False
-    wa, wb = (set(re.sub(r"\b20\d\d\b", "", worte(x["titel"])).split()) - _FUELL for x in (a, b))
+    stamm = norm(a["ort"]).split(" ")[0][:-1] or "?"        # 'Alzeyer Fastnachtsumzug' = 'Großer Fastnachtszug in Alzey'
+    wa, wb = ({w.replace("umzug", "zug") for w in re.sub(r"\b\d+\b", "", worte(x["titel"])).split() if not w.startswith(stamm)}
+              - _FUELL for x in (a, b))
     if not wa or not wb:
         return worte(a["titel"]) == worte(b["titel"])
     return len(wa & wb) / min(len(wa), len(wb)) >= 0.75

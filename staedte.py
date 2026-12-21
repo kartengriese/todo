@@ -4,7 +4,8 @@ Fast jede Stadt hat ein anderes System. Deshalb gibt es keinen Code je Stadt, so
   1. bekannte Schnittstellen (ionas4 wie in Gernsheim, WordPress-Kalender „The Events Calendar“)
   2. schema.org-Angaben oder eine Kalenderdatei (.ics) auf der Kalenderseite
   3. allgemein: jede Überschrift/jeder Link, der nach einem passenden Fest klingt, mit dem Datum direkt daneben
-Findet er den Kalender einer Stadt nicht, hier die genaue Adresse eintragen: "Name": "domain.de/pfad/zum/kalender".
+Findet er den Kalender einer Stadt nicht, hier die genaue Adresse eintragen: Name=domain.de/pfad/zum/kalender
+(mehrere mit | trennen, {tag} = heutiges Datum).
 """
 import json
 import re
@@ -17,11 +18,11 @@ STAEDTE = dict(z.split("=", 1) for z in """
 Biebesheim=biebesheim-am-rhein.de
 Groß-Rohrheim=gross-rohrheim.de
 Stockstadt=stockstadt.de
-Biblis=biblis.eu
+Biblis=buergerstiftung-biblis.de/events/
 Alsbach-Hähnlein=alsbach-haehnlein.de
-Bickenbach=bickenbach-bergstrasse.de
+Bickenbach=bickenbach-bergstrasse.de/de/veranstaltungen/
 Riedstadt=riedstadt.de/leben-in-riedstadt/veranstaltungskalender
-Zwingenberg=zwingenberg.de
+Zwingenberg=zwingenberg.de/de/veranstaltungen/
 Pfungstadt=pfungstadt.de
 Einhausen=einhausen.de
 Seeheim-Jugenheim=seeheim-jugenheim.de
@@ -31,7 +32,7 @@ Griesheim=griesheim.de
 Lorsch=lorsch.de/de/veranstaltungen/uebersicht.php
 Heppenheim=heppenheim.de/heppenheim-erleben/kultur-events/veranstaltungskalender/
 Lautertal=lautertal.de
-Darmstadt=darmstadt.de/veranstaltungskalender
+Darmstadt=darmstadt.de/veranstaltungskalender/{tag}/seite-1/barrierefreiheit-0/kategorien-10|darmstadt.de/veranstaltungskalender/{tag}/seite-1/barrierefreiheit-0/kategorien-21|darmstadt.de/veranstaltungskalender/{tag}/seite-1/barrierefreiheit-0/kategorien-37
 Mühltal=muehltal.de
 Modautal=modautal.de
 Büttelborn=buettelborn.de
@@ -57,7 +58,7 @@ Birkenau=birkenau.de
 Egelsbach=egelsbach.de
 Fränkisch-Crumbach=fraenkisch-crumbach.de
 Messel=messel.de
-Rüsselsheim=ruesselsheim.de
+Rüsselsheim=ruesselsheim.de/stadt/veranstaltungen/
 Mörfelden-Walldorf=moerfelden-walldorf.de
 Groß-Zimmern=gross-zimmern.de
 Bischofsheim=bischofsheim.de
@@ -97,7 +98,7 @@ Sulzbach=sulzbach-taunus.de
 Kiedrich=kiedrich.de
 Kelkheim=kelkheim.de
 Bad Soden=bad-soden.de
-Offenbach=offenbach.de
+Offenbach=offenbach.de/buerger_innen/freizeit/veranstaltungen/kalender/index.php
 Obertshausen=obertshausen.de
 Eschborn=eschborn.de
 Eppstein=eppstein.de
@@ -111,7 +112,7 @@ Niedernhausen=niedernhausen.de
 Hainburg=hainburg.de
 Laudenbach=gemeinde-laudenbach.de
 Hemsbach=hemsbach.de
-Weinheim=weinheim.de
+Weinheim=weinheim.de/site/WeinheimRoot/VXC/2795837/loadData/loadData.json?action=pre&q=&q.z.von=&q.z.bis=&q.sammelbegrif.id=-1&zeitraum=&SORT=2&dateformat=XDATE&anz=300
 Mannheim=mannheim.de
 Heddesheim=heddesheim.de
 Hirschberg=hirschberg-bergstrasse.de
@@ -159,23 +160,40 @@ Deidesheim=deidesheim.de
 Speyer=speyer.de
 """.strip().splitlines())
 
+# Termine, die nur als Fließtext auf der Seite stehen (von Hand übernommen): Stadt -> (Titel, von, bis, Seite)
+FESTE = {"Groß-Rohrheim": [
+    ("Maimarkt", date(2027, 5, 22), date(2027, 5, 23), "https://www.gross-rohrheim.de/freizeit-kultur/veranstaltungen/veranstaltungskalender/langfristige-termine"),
+    ("Kirchweih", date(2027, 8, 21), None, "https://www.gross-rohrheim.de/freizeit-kultur/veranstaltungen/kirchweih")]}
+
 SEITEN = 6            # so viele Seiten eines Kalenders werden höchstens durchgeblättert
 MONATE = {"jan": 1, "feb": 2, "mär": 3, "mar": 3, "apr": 4, "mai": 5, "jun": 6, "jul": 7, "aug": 8, "sep": 9, "okt": 10,
           "nov": 11, "dez": 12}
-_M = r"(?:jan|feb|mär|mar|apr|mai|jun|jul|aug|sep|okt|nov|dez)[a-zä]*\.?"
-_TAG = rf"\d{{1,2}}\.\s?(?:\d{{1,2}}\.|{_M})(?:\s?(?:20)?\d\d(?!\d|[:.]\d|\s?uhr))?"
+_M = (r"(?:jan(?:uar)?|feb(?:ruar)?|märz?|mar|apr(?:il)?|mai|juni?|juli?|aug(?:ust)?|sept?(?:ember)?|okt(?:ober)?|nov(?:ember)?|"
+      r"dez(?:ember)?)(?![a-zäöü])\.?")
+_TAG = rf"\d{{1,2}}(?:\.\s?\d{{1,2}}\.|\.?\s?{_M})(?:\s?(?:20)?\d\d(?!\d|[:.]\d|\s?uhr))?"
 DATUM = re.compile(rf"(?<![\d.])({_TAG})|(?<!\d)(20\d\d-\d\d-\d\d)", re.I)
 BEREICH = re.compile(rf"(?<![\d.])(\d{{1,2}}\.(?:\s?(?:\d{{1,2}}\.|{_M}))?(?:\s?20\d\d)?)\s*(?:-|–|—|bis(?: zum)?|und|\+|/)\s*"
                      rf"(?:(?:mo|di|mi|do|fr|sa|so)[a-z]*\.?,?\s*)?({_TAG})", re.I)
 UHR = re.compile(r"(\d{1,2})[:.](\d\d)\s*(?:uhr)?\s*(?:-|–|bis)\s*(\d{1,2})[:.](\d\d)\s*(?:uhr)?|(?:ab\s*)?(\d{1,2})(?:[:.](\d\d))?\s*uhr", re.I)
 WEITER = re.compile(r"^(mehr|weiter|details?|zur|alle|hier|info|lesen|download|anzeigen|ansehen|kalender|termin|teilen|»|›|>)", re.I)
-ALLGEMEIN = {"feste", "fest", "maerkte", "markt", "feste maerkte", "feste und maerkte", "maerkte und feste", "flohmaerkte",
-             "kinder", "familie", "familien", "familie kinder", "kinder familie", "kinder und familie", "familie und kinder",
-             "kinder und jugendliche", "kinder jugend", "kinder und jugend", "kinder jugendliche", "messen", "messe",
-             "festival", "festivals", "fastnacht", "kerb", "kerwe", "weihnachten", "advent", "messen maerkte",
-             "maerkte messen", "volksfest", "umzug", "umzuege", "veranstaltungen fuer kinder", "flohmarkt basar",
-             "maerkte feste", "fest markt", "kinderveranstaltung", "kinderveranstaltungen", "familienveranstaltung",
-             "boersen maerkte", "fasching", "karneval fasching", "festlichkeiten", "familie kinder jugend"}
+
+
+GATTUNG = set("""events event feste fest maerkte markt flohmaerkte flohmarkt messen messe familie familien kinder kind und fuer der die das
+    jugend jugendliche jugendlichen angebote angebot veranstaltungen veranstaltung kerb kerwe fastnacht fasching karneval weihnachten advent
+    umzuege umzug festival festivals festlichkeiten volksfeste volksfest kategorie maerkten festen im in von aus mit kreativ sport kultur musik
+    oeffentliche vereine boersen boerse basar brauchtum tradition ferien alle eltern weihnachtsveranstaltungen""".split())
+
+
+def brauchbar(titel):
+    """Echter Titel – keine Kategorie ('Märkte und Messen') und kein Satz aus der Beschreibung."""
+    if len(titel) < 4 or len(titel) > 110 or WEITER.match(titel) or re.search(r"(\.\.\.|…)$|@", titel):
+        return False
+    if re.match(r"(für (kinder|familien)|immer |jeden |bei der |an diesem|am \w+ (die|der)|gemeinsame |ein bunter|schauplatz)", titel, re.I):
+        return False
+    if re.search(r"melden!?$|\bsind eingeladen|freuen wir|findet .* statt", titel, re.I):
+        return False
+    worte = ev.worte(titel).split()
+    return len(worte) == 1 and worte[0] in {"flohmarkt", "kerb", "kerwe", "volksfest"} or not set(worte) <= GATTUNG
 
 
 def datum_lesen(text, heute):
@@ -184,7 +202,7 @@ def datum_lesen(text, heute):
     if m := re.match(r"(20\d\d)-(\d\d)-(\d\d)", text):
         teile = int(m[1]), int(m[2]), int(m[3])
     else:
-        m = re.match(rf"(\d{{1,2}})\.\s?(?:(\d{{1,2}})\.|({_M}))\s?(\d{{2,4}})?", text)
+        m = re.match(rf"(\d{{1,2}})\.?\s?(?:(\d{{1,2}})\.|({_M}))\s?(\d{{2,4}})?", text)
         if not m:
             return None
         monat = int(m[2]) if m[2] else MONATE[m[3][:3]]
@@ -329,10 +347,18 @@ def aus_schema(s, seite):
                    ort if isinstance(ort, str) else "", url if isinstance(url, str) and url.startswith("http") else seite)
 
 
+def aus_json(text, seite):
+    """Weinheim: Liste mit titel, von, bis, location."""
+    for e in json.loads(text):
+        von, bis = (datetime.strptime(e[k], "%d.%m.%Y").date() if re.fullmatch(r"\d\d\.\d\d\.\d{4}", str(e.get(k))) else None for k in ("von", "bis"))
+        ort = ", ".join(x for x in (e.get("location"), f"{e.get('location_strasse') or ''} {e.get('location_hausnr') or ''}".strip()) if x)
+        yield ev.text_aus(ev.suppe(e.get("titel") or "")), von, bis, "", ort, "https://www.weinheim.de/veranstaltungskalender.html"
+
+
 def titel_von(k):
     """Reiner Titel eines Links oder einer Überschrift, ohne mitgeschriebenes Datum und Uhrzeit."""
     innen = k.find(["h1", "h2", "h3", "h4", "h5", "strong"]) if k.name == "a" else None
-    t = ev.text_aus(innen or k)
+    t = re.sub(r"\(öffnet in .*?\)|externer link:?|[→➔»›🎉]", " ", ev.text_aus(innen or k), flags=re.I)
     if DATUM.search(t):
         t = re.sub(r"\b(mo|di|mi|do|fr|sa|so)(ntag|enstag|ttwoch|nnerstag|eitag|mstag|nntag)?\b[.,]*(?=\s*[\d,–-]|\s*$)", " ", t, flags=re.I)
         t = UHR.sub(" ", DATUM.sub(" ", BEREICH.sub(" ", t)))
@@ -346,13 +372,16 @@ def aus_liste(s, seite, heute):
     for t in s.find_all("time"):  # <time datetime="2026-12-24 15:00"> ist genauer als der Text
         if (m := re.match(r"20\d\d-\d\d-\d\d", t.get("datetime") or "")) and not DATUM.search(t.get_text(" ")):
             t.append(f" {m[0]} ")
-    gesehen = set()
+    for x in s.find_all(class_=re.compile(r"datepicker|em-cal|calendar-(grid|table|month)|monat", re.I)):
+        if not x.decomposed and len(re.findall(r"\b\d{1,2}\b", x.get_text(" "))) > 27 and x.name != "body":
+            x.decompose()  # Monatsblatt neben der Liste
+    gesehen, kaesten, spaeter = set(), 0, []
     for k in s.find_all(["a", "h2", "h3", "h4", "h5", "strong"]):
         roh = ev.text_aus(k)
         if not 4 <= len(roh) <= 260:
             continue
         titel = titel_von(k)
-        if len(titel) < 4 or len(titel) > 160 or WEITER.match(titel) or ev.worte(titel) in ALLGEMEIN or not ev.einordnen(titel):
+        if not brauchbar(titel) or not ev.einordnen(titel):
             continue
         eigen = DATUM.search(roh)
         block = k
@@ -363,6 +392,7 @@ def aus_liste(s, seite, heute):
         text = ev.sauber(block.get_text(" "))
         if eigen or len(text) <= 900 and len({m[0] for m in DATUM.finditer(text)}) <= 3:
             stelle = text                                         # eigener Kasten je Termin
+            kaesten += 1
         else:                                                     # Liste mit Zwischenüberschriften: letztes Datum davor
             davor = []
             for t in k.find_all_previous(string=DATUM):
@@ -371,6 +401,8 @@ def aus_liste(s, seite, heute):
             if not davor or block.name == "body" and len(text) > 60000:
                 continue
             stelle = davor[0]
+            if zeitraum_lesen(stelle, heute)[0] == heute:
+                continue
         von, bis = zeitraum_lesen(stelle, heute)
         if not von or (bis or von) < heute or von > heute + timedelta(days=550):
             continue
@@ -382,7 +414,13 @@ def aus_liste(s, seite, heute):
         if schluessel in gesehen:
             continue
         gesehen.add(schluessel)
-        yield titel, von, bis, uhrzeit(stelle if len(stelle) <= 900 else ""), "", link
+        eintrag = titel, von, bis, uhrzeit(stelle if len(stelle) <= 900 else ""), "", link
+        if stelle is text:
+            yield eintrag
+        else:
+            spaeter.append(eintrag)
+    if kaesten < 3:
+        yield from spaeter
 
 
 def naechste_seiten(s, seite):
@@ -401,6 +439,7 @@ def naechste_seiten(s, seite):
 def stadt_lesen(name, adresse, heute, bekannt=None):
     """-> (Termine, Angaben). bekannt = beim letzten Mal gefundene Kalenderseite, spart die Suche."""
     holen = ev.Holer()
+    adresse, *weitere = adresse.replace("{tag}", heute.strftime("%d-%m-%Y")).split("|")
     start = "https://" + ("" if adresse.startswith("www.") or adresse.count(".") > 1 else "www.") + adresse
     angaben = {"seite": "", "weg": "", "eintraege": 0}
     try:
@@ -409,7 +448,7 @@ def stadt_lesen(name, adresse, heute, bekannt=None):
         start = "https://" + adresse
         html, kandidaten = kalender_finden(holen, name, start)
     if urlsplit(start).path.strip("/"):
-        kandidaten = [start]
+        kandidaten = [start] + ["https://www." + w for w in weitere]
     elif bekannt:
         kandidaten = [bekannt] + [k for k in kandidaten if k != bekannt][:1]
     roh = []
@@ -434,6 +473,9 @@ def stadt_lesen(name, adresse, heute, bekannt=None):
         except OSError as f:
             fehler = str(f)[:120]
             continue
+        if html.lstrip().startswith("[{"):
+            versuch("Schnittstelle", lambda: list(aus_json(html, seite)), seite)
+            break
         s = ev.suppe(html)
         angaben["seite"] = angaben["seite"] or seite
         if ":res/modules" in html:
@@ -443,10 +485,12 @@ def stadt_lesen(name, adresse, heute, bekannt=None):
         versuch("schema.org", lambda: list(aus_schema(s, seite)), seite)
         if not roh:
             dateien = {urljoin(seite, a["href"].replace("webcal://", "https://")) for a in s.find_all("a", href=True)
-                       if re.search(r"\.ics|ical=|/ical|webcal://", a["href"])}
+                       if re.search(r"\.ics|ical=|/ical|webcal://|createIcalList", a["href"])}
+            sammel = {u for u in dateien if "createIcalList" in u}  # „Alle künftigen Termine im Kalender speichern“
+            dateien = sammel or dateien
             if len(dateien) == 1:
                 versuch("Kalenderdatei", lambda: list(aus_ics(holen(dateien.copy().pop()), seite)), seite)
-        if len(roh) > 3:
+        if len(roh) > 3 and angaben["weg"] != "Liste":
             break
         offen, fertig, gefunden = [seite], set(), list(roh)
         while offen and len(fertig) < SEITEN:
@@ -464,8 +508,9 @@ def stadt_lesen(name, adresse, heute, bekannt=None):
         if len(gefunden) > len(roh):
             roh[:] = gefunden
             angaben.update(seite=seite, weg="Liste")
-        if roh:
+        if roh and not weitere:
             break
+    roh += [(titel, von, bis, "", "", seite) for titel, von, bis, seite in FESTE.get(name, [])]
     angaben["eintraege"] = len(roh)
     if not kandidaten and not roh:
         angaben["fehler"] = "kein Kalender auf der Startseite gefunden"
@@ -483,8 +528,12 @@ def stadt_lesen(name, adresse, heute, bekannt=None):
     liste = []
     for g in gruppen.values():
         g.sort(key=lambda t: t["datum"])
+        if len(g) >= 4:  # wöchentliche Gruppen und Dauertermine: nur die nächsten zeigen
+            g = g[:1 if g[0]["kategorie"] == "familie" else 4]
         for von, bis, _ in ev.zusammenfassen([(date.fromisoformat(t["datum"]), date.fromisoformat(t["bis"] or t["datum"]), "") for t in g]):
             t = next(t for t in g if t["datum"] == von.isoformat())
             liste.append({**t, "bis": bis.isoformat() if bis > von else None})
     angaben["passend"] = len(liste)
+    for t in liste:
+        t["zeit"] = re.sub(r"^(\d\d:\d\d)–23:59 Uhr$", r"ab \1 Uhr", t["zeit"])
     return liste, angaben
