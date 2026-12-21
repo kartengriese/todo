@@ -1723,6 +1723,19 @@ def einplanen(aid):
 
 # ---------------------------------------------------------------- Vorlagen fürs HTML
 
+# ---------------------------------------------------------------- Schreibtisch-Display
+
+@app.route("/display")
+def display():
+    """Station „todo“ der Display-Runde (Raspberry Pi am Schreibtisch, siehe Kartenapp /display)."""
+    from werkzeug.datastructures import MultiDict
+    offen = db().execute(LISTE_SQL.format("", "v.datum IS NULL, v.datum, v.id"), ("",)).fetchall()
+    sendungen = db().execute("SELECT * FROM sendung WHERE angekommen IS NULL ORDER BY datum DESC, id DESC LIMIT 5").fetchall()
+    tipps, _ = vorschlaege(db().execute(AUSFLUG_SQL).fetchall(), ausflug_filter(MultiDict()), 0)
+    return render_template("display.html", naechstes=als_naechstes(offen, 4), sendungen=sendungen,
+                           tipp=tipps[0] if tipps else None)
+
+
 TEMPLATES = {
 "base.html": """<!doctype html>
 <html lang="de"><head>
@@ -2457,6 +2470,112 @@ document.getElementById("datum").addEventListener("change", e => {
   <button class="warn" name="loeschen" value="1">Vorlage löschen</button>
 </form>
 {% endblock %}""",
+"display.html": """<!doctype html>
+<html lang="de"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Display – To-Do</title>
+<style>
+/* Schreibtisch-Display: 5 Zoll, quer oder hochkant, aus etwa einem Meter lesbar */
+:root{--bg:#141414;--feld:#1f1f1e;--text:#f2efe8;--grau:#8f8b83;--akzent:#e2b54a;--gruen:#7fb88a;--rot:#e07a5f;--linie:#2c2b29}
+*{box-sizing:border-box;margin:0}
+html,body{height:100%;background:var(--bg);color:var(--text);font:clamp(14px,2.2vmin + 6px,26px)/1.3 system-ui,-apple-system,"Segoe UI",sans-serif;
+  overflow:hidden;cursor:none;-webkit-user-select:none;user-select:none}
+.rahmen{height:100%;display:flex;flex-direction:column;padding:3vmin 4vmin 2.4vmin}
+.kopf{display:flex;align-items:baseline;justify-content:space-between;gap:1em;margin-bottom:2.4vmin}
+.kopf h1{font-size:1.15em;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--akzent)}
+.uhr{font-size:1.6em;font-weight:300;font-variant-numeric:tabular-nums}
+.uhr small{font-size:.5em;color:var(--grau);margin-left:.5em}
+.inhalt{flex:1;min-height:0;display:grid;gap:2.4vmin;grid-template-columns:1.25fr 1fr}
+@media (orientation:portrait){.inhalt{grid-template-columns:1fr;grid-template-rows:auto 1fr}}
+.feld{background:var(--feld);border-radius:1.6vmin;padding:2.4vmin 2.8vmin;min-height:0;overflow:hidden;display:flex;flex-direction:column}
+.feld h2{font-size:.72em;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--grau);margin-bottom:1.2vmin}
+.zahlen{display:grid;grid-template-columns:repeat(3,1fr);gap:1.6vmin}
+.zahl{min-width:0}
+.zahl b{display:block;white-space:nowrap;font-size:2.1em;font-weight:700;line-height:1.05;font-variant-numeric:tabular-nums}
+.zahl span{color:var(--grau);font-size:.8em}
+.zahl i{display:block;font-style:normal;color:var(--gruen);font-size:.85em;font-variant-numeric:tabular-nums}
+.liste{list-style:none;padding:0}
+.liste li{padding:.45em 0;border-top:1px solid var(--linie);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.liste li:first-child{border-top:0}
+.liste .zeit{color:var(--grau);font-variant-numeric:tabular-nums;margin-right:.6em}
+.liste .warn{color:var(--rot)}
+.links{display:flex;flex-direction:column;gap:2.4vmin;min-height:0}
+.karte{display:flex;gap:2.4vmin;align-items:center;flex:1;min-height:0}
+.karte img{height:100%;max-height:100%;max-width:55%;object-fit:contain;border-radius:1vmin}
+.karte p{font-size:.95em}
+.karte .preis{font-size:1.7em;font-weight:700;color:var(--akzent);margin-top:.4em}
+.leer{color:var(--grau)}
+.fuss{display:flex;justify-content:center;gap:1.2vmin;margin-top:2vmin}
+.fuss span{width:1.4vmin;height:1.4vmin;border-radius:50%;background:var(--linie)}
+.fuss span.an{background:var(--akzent)}
+.balken{height:.5vmin;background:var(--linie);margin-top:1.2vmin;border-radius:1vmin;overflow:hidden}
+.balken i{display:block;height:100%;width:0;background:var(--akzent)}
+</style>
+</head><body>
+<div class="rahmen">
+  <div class="kopf"><h1>To-Do</h1><div class="uhr" id="uhr"></div></div>
+  <div class="inhalt">
+    <div class="feld"><h2>Als Nächstes</h2>
+      {% if naechstes %}<ul class="liste">
+      {% for e in naechstes %}<li><span class="zeit{{ ' warn' if e.dringend }}">{{ e.termin|abstand }}</span>{{ e.v.titel }}
+        <span class="grau">· {{ e.offen }} offen{% if e.art != "Termin" %} · {{ e.art }}{% endif %}</span></li>{% endfor %}
+      </ul>{% else %}<p class="leer">Nichts offen.</p>{% endif %}
+    </div>
+    <div class="links">
+      <div class="feld" style="flex:1"><h2>Unterwegs</h2>
+        {% if sendungen %}<ul class="liste">
+        {% for s in sendungen %}<li>{{ s.shop }}{% if s.status %} <span class="{{ 'warn' if s.status == 'Problem' else 'gruen' }}">· {{ s.status }}</span>{% endif %}</li>{% endfor %}
+        </ul>{% else %}<p class="leer">Keine Pakete unterwegs.</p>{% endif %}
+      </div>
+      {% if tipp %}<div class="feld"><h2>Ausflugstipp</h2>
+        <p>{{ tipp.name }}</p><p class="grau">{{ tipp.ort }}{% if tipp.fahrzeit %} · {{ tipp.fahrzeit }} Min.{% endif %}</p></div>{% endif %}
+    </div>
+  </div>
+  <div class="balken"><i id="balken"></i></div>
+  <div class="fuss" id="punkte"></div>
+</div>
+<style>.grau{color:var(--grau)}.gruen{color:var(--gruen)}.liste li{white-space:normal}</style>
+<script>
+// ── Runde über alle Apps (gleiches Stück in Kartenapp, To-Do und Pokédex) ──────────────────────────
+// Adresse: …/display?runde=shop,videos,todo,pokemon&sek=30&station=shop
+// Nach `sek` Sekunden (oder beim Antippen) geht es zur nächsten Station, auch in die anderen Apps.
+const STATIONEN = {
+  shop: "https://app.kartengriese.de/display",
+  videos: "https://app.kartengriese.de/display",
+  todo: "https://todo.kartengriese.de/display",
+  pokemon: "https://pokemon.kartengriese.de/display.html",
+};
+const PARAM = new URLSearchParams(location.search);
+const RUNDE = (PARAM.get("runde") || "shop,videos,todo,pokemon").split(",").filter(s => STATIONEN[s]);
+const SEK = Math.max(5, Number(PARAM.get("sek")) || 30);
+function rundeStarten(standard) {
+  const station = RUNDE.includes(PARAM.get("station")) ? PARAM.get("station") : standard;
+  const i = RUNDE.indexOf(station);
+  document.getElementById("punkte").innerHTML = RUNDE.map((_, j) => `<span${j === i ? ' class="an"' : ""}></span>`).join("");
+  const weiter = () => {
+    const naechste = RUNDE[(i + 1) % RUNDE.length] || station;
+    location.replace(STATIONEN[naechste] + "?" + new URLSearchParams({runde: RUNDE.join(","), sek: SEK, station: naechste}));
+  };
+  const start = Date.now(), balken = document.getElementById("balken");
+  setInterval(() => {
+    const anteil = (Date.now() - start) / (SEK * 1000);
+    balken.style.width = Math.min(100, anteil * 100) + "%";
+    if (anteil >= 1) weiter();
+  }, 250);
+  document.addEventListener("click", weiter);
+  const uhr = document.getElementById("uhr"), tick = () => {
+    const d = new Date();
+    uhr.innerHTML = d.toLocaleTimeString("de-DE", {hour: "2-digit", minute: "2-digit"}) +
+      `<small>${d.toLocaleDateString("de-DE", {weekday: "short", day: "numeric", month: "short"})}</small>`;
+  };
+  tick(); setInterval(tick, 1000);
+  return station;
+}
+// ────────────────────────────────────────────────────────────────────────────────────────────────
+rundeStarten("todo");
+</script>
+</body></html>""",
 }
 
 app.jinja_loader = DictLoader(TEMPLATES)
