@@ -47,6 +47,7 @@ from jinja2 import DictLoader
 from markupsafe import Markup, escape
 
 import events as quellen
+import staedte
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "bitte-aendern")
@@ -1843,11 +1844,42 @@ def events_holen():
             print(f"{name}: {eintrag}")
             stand_setzen("events_status", json.dumps({**events_status(), name: eintrag}, ensure_ascii=False))
             db().commit()
+        staedte_holen()
         db().execute("DELETE FROM event WHERE COALESCE(bis, datum) < ?", ((heute() - timedelta(days=7)).isoformat(),))
         db().execute("DELETE FROM event_seite WHERE geholt < ?", ((heute() - timedelta(days=60)).isoformat(),))
     finally:
         stand_setzen("events_laeuft", "0")
         db().commit()
+
+
+def staedte_holen():
+    """Kalender aller Städte im Umkreis, mehrere Städte gleichzeitig (je Seite trotzdem mit Pause)."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    stand = json.loads(stand_lesen("staedte_status") or "{}")
+    stand = {n: a for n, a in stand.items() if n in staedte.STAEDTE}
+    tag_ = heute()
+
+    def lesen(name):
+        try:
+            return staedte.stadt_lesen(name, staedte.STAEDTE[name], tag_, stand.get(name, {}).get("seite") or None)
+        except Exception as fehler:
+            return None, {"fehler": f"{type(fehler).__name__}: {fehler}"[:160]}
+
+    with ThreadPoolExecutor(6) as gleichzeitig:
+        auftraege = {gleichzeitig.submit(lesen, n): n for n in staedte.STAEDTE}
+        for a in as_completed(auftraege):
+            name, (liste, angaben) = auftraege[a], a.result()
+            alt = stand.get(name, {})
+            if not angaben.get("seite") and alt.get("seite"):
+                angaben["seite"] = alt["seite"]
+            # nichts gelesen, obwohl es früher ging: wohl eine Störung – bisherige Termine stehen lassen
+            if liste or (liste is not None and not angaben.get("fehler")):
+                events_speichern(f"Stadt {name}", liste)
+            stand[name] = angaben
+            stand_setzen("staedte_status", json.dumps(stand, ensure_ascii=False))
+            lebenszeichen()
+            db().commit()
+    print(f"Städte: {sum(1 for a in stand.values() if not a.get('fehler'))} von {len(stand)} gelesen")
 
 
 def dauerlaeufer(e):
@@ -1900,6 +1932,15 @@ def events():
                            gemerkt=[e for e in events_liste(heute()) if e["gemerkt"]],
                            status=status, fehler=[n for n, s in status.items() if s.get("fehler")],
                            zuletzt=max((s["wann"] for s in status.values()), default=""), laeuft=events_laeuft())
+
+
+@app.route("/events/staedte")
+def events_staedte():
+    stand = json.loads(stand_lesen("staedte_status") or "{}")
+    zahl = {r["quelle"]: r["n"] for r in db().execute("SELECT quelle, COUNT(*) AS n FROM event GROUP BY quelle")}
+    zeilen_ = sorted(((n, stand.get(n, {}), zahl.get(f"Stadt {n}", 0)) for n in staedte.STAEDTE),
+                     key=lambda z: (bool(z[1].get("fehler")), z[0]))
+    return render_template("events_staedte.html", zeilen=zeilen_, gut=sum(1 for z in zeilen_ if z[1] and not z[1].get("fehler")))
 
 
 @app.route("/events/abrufen", methods=["POST"])
@@ -2705,7 +2746,7 @@ document.getElementById("datum").addEventListener("change", e => {
   </select>
   <noscript><button>Filtern</button></noscript>
   </form>
-  {% if laeuft %}<p class="klein" style="margin-top:.5rem">Der erste Abruf dauert etwa 10 Minuten, danach geht es schneller. Seite später neu laden.</p>{% endif %}
+  {% if laeuft %}<p class="klein" style="margin-top:.5rem">Der erste Abruf dauert etwa 15 Minuten, danach geht es schneller. Seite später neu laden.</p>{% endif %}
   {% if fehler %}<p class="dringend">Zuletzt nicht lesbar: {{ fehler|join(', ') }} – die bisherigen Termine bleiben stehen.</p>{% endif %}
 </div>
 
@@ -2729,9 +2770,25 @@ document.getElementById("datum").addEventListener("change", e => {
 <details class="karte"><summary>Quellen (Stand {{ zuletzt|kurzzeit }})</summary>
   <ul class="liste">
   {% for n, s in status.items() %}<li><span class="text" style="flex:1;min-width:0">{{ n }}<span class="klein {{ 'dringend' if s.fehler }}">{{ s.fehler or (s.anzahl ~ ' Termine, ' ~ s.neu ~ ' neu') }}</span></span><span class="meta">{{ s.wann|kurzzeit }}</span></li>{% endfor %}
+  <li><a class="text" href="{{ url_for('events_staedte') }}">Stadtkalender im Umkreis ›</a></li>
   </ul></details>
 {% endif %}
 <p class="klein">Fahrzeiten ab Gernsheim ohne Stau. Wird täglich um 8 Uhr aktualisiert, donnerstags kommt die Wochenübersicht. Vor dem Losfahren kurz beim Veranstalter prüfen.</p>
+{% endblock %}""",
+
+"events_staedte.html": """{% extends "base.html" %}
+{% block titel %}Stadtkalender{% endblock %}
+{% block inhalt %}
+<h1><a href="{{ url_for('events') }}" style="color:inherit">‹ Events</a></h1>
+<div class="karte"><h2>Stadtkalender</h2>
+  <p class="klein">{{ gut }} von {{ zeilen|length }} Städten liefern Termine. Doppelte aus anderen Quellen zählen nicht mit.</p>
+  <ul class="liste">
+  {% for n, a, zahl in zeilen %}
+    <li><span class="text" style="flex:1;min-width:0">{{ n }}<span class="klein {{ 'dringend' if a.fehler }}">{{ a.fehler or (a.weg or 'noch nicht abgerufen') }}{% if a.passend is defined and not a.fehler %} · {{ a.passend }} passend{% endif %}</span></span>
+      <span class="meta">{{ zahl }}</span>
+      {% if a.seite %}<a class="kauf" href="{{ a.seite }}" target="_blank" rel="noopener noreferrer">Kalender ›</a>{% endif %}</li>
+  {% endfor %}
+  </ul></div>
 {% endblock %}""",
 
 "event.html": """{% extends "base.html" %}
