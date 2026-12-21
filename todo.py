@@ -32,6 +32,7 @@ import math
 import os
 import random
 import re
+import secrets
 import sqlite3
 import subprocess
 import sys
@@ -209,6 +210,7 @@ CREATE TABLE IF NOT EXISTS event (
     entdeckt   TEXT NOT NULL,
     gemerkt    INTEGER NOT NULL DEFAULT 0,
     aus        INTEGER NOT NULL DEFAULT 0,
+    erinnert   TEXT,
     veranstaltung_id INTEGER REFERENCES veranstaltung(id) ON DELETE SET NULL,
     UNIQUE (quelle, schluessel)
 );
@@ -257,6 +259,7 @@ def einrichten(conn):
     for spalte in ("status", "status_zeit"):
         spalte_ergaenzen(conn, "sendung", spalte, "TEXT")
     spalte_ergaenzen(conn, "sendung", "titel_fest", "INTEGER NOT NULL DEFAULT 0")
+    spalte_ergaenzen(conn, "event", "erinnert", "TEXT")
     spalte_ergaenzen(conn, "ausflug", "gemerkt", "INTEGER NOT NULL DEFAULT 0")
     conn.executescript(SCHEMA)
     if neu:  # nur beim allerersten Start: Beispiel-Vorlagen
@@ -778,7 +781,7 @@ def immer_dabei():
 
 @app.before_request
 def login_pflicht():
-    if request.endpoint in ("login", "static", "robots", "display_json") or session.get("ok"):
+    if request.endpoint in ("login", "static", "robots", "display_json", "events_kalender") or session.get("ok"):
         return
     return redirect(url_for("login", next=request.full_path))
 
@@ -1916,16 +1919,133 @@ def zurueck_zu(standard):
     return redirect(ziel if ziel.startswith("/") and not ziel.startswith(("//", "/\\")) else standard)
 
 
+# ---- Wetter: Open-Meteo, kostenlos und ohne Anmeldung; Vorhersage für Gernsheim, gilt grob für den ganzen Umkreis
+WETTER_URL = ("https://api.open-meteo.com/v1/forecast?latitude=49.75&longitude=8.49&timezone=Europe%2FBerlin&forecast_days=14"
+              "&daily=weather_code,temperature_2m_max,precipitation_probability_max")
+WETTER_CODES = ((0, "sonnig"), (2, "heiter"), (3, "bedeckt"), (48, "Nebel"), (57, "Niesel"), (67, "Regen"), (77, "Schnee"),
+                (82, "Schauer"), (86, "Schneeschauer"), (99, "Gewitter"))
+
+
+def wetter():
+    """{Tag: '8°, Schauer (40 %)'} für zwei Wochen; höchstens alle drei Stunden neu geholt. Ohne Antwort: zuletzt bekanntes."""
+    stand = json.loads(stand_lesen("wetter") or "{}")
+    if time.time() - stand.get("versucht", 0) > 3 * 3600:
+        stand["versucht"] = time.time()
+        try:
+            with urllib.request.urlopen(WETTER_URL, timeout=4) as antwort:
+                d = json.load(antwort)["daily"]
+            tage = {}
+            for tag_, code, grad, regen in zip(d["time"], d["weather_code"], d["temperature_2m_max"], d["precipitation_probability_max"]):
+                if code is None or grad is None:
+                    continue
+                art = next((t for bis_, t in WETTER_CODES if code <= bis_), "")
+                tage[tag_] = f"{round(grad)}°, {art}" + (f" ({regen} %)" if regen and regen >= 20 else "")
+            stand["tage"] = tage
+        except (OSError, ValueError, KeyError, TypeError) as fehler:
+            print(f"Wetter nicht erreichbar: {fehler}")
+        stand_setzen("wetter", json.dumps(stand, ensure_ascii=False))
+        db().commit()
+    return {t: w for t, w in stand.get("tage", {}).items() if t >= heute().isoformat()}
+
+
+# ---- Gemerkte Events im Handykalender: Abo-Adresse mit geheimem Schlüssel, weil Kalender-Apps sich nicht anmelden können
+
+def kalender_adresse():
+    schluessel_ = stand_lesen("kalender_schluessel")
+    if not schluessel_:
+        schluessel_ = secrets.token_urlsafe(24)
+        stand_setzen("kalender_schluessel", schluessel_)
+        db().commit()
+    return (BASE_URL or request.host_url.rstrip("/")) + url_for("events_kalender", schluessel=schluessel_)
+
+
+@app.route("/kalender/<schluessel>.ics")
+def events_kalender(schluessel):
+    soll = stand_lesen("kalender_schluessel") or ""
+    if not soll or not hmac.compare_digest(schluessel.encode(), soll.encode()):
+        abort(404)
+
+    def klar(t):
+        return (t or "").replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", "\\n")
+
+    aus_ = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//kartengriese//To-Do Events//DE", "CALSCALE:GREGORIAN",
+            "X-WR-CALNAME:Gemerkte Events", "REFRESH-INTERVAL;VALUE=DURATION:PT6H", "X-PUBLISHED-TTL:PT6H"]
+    berlin = ZoneInfo("Europe/Berlin")
+    for e in db().execute("SELECT * FROM event WHERE gemerkt = 1 AND aus = 0 ORDER BY datum"):
+        tag_, bis_ = date.fromisoformat(e["datum"]), date.fromisoformat(e["bis"] or e["datum"])
+        uhr = re.search(r"(\d{1,2})(?::(\d\d))?(?:–(\d{1,2})(?::(\d\d))?)? Uhr", e["zeit"] or "")
+        aus_ += ["BEGIN:VEVENT", f"UID:event-{e['id']}@todo", f"DTSTAMP:{e['entdeckt'].replace('-', '')}T000000Z"]
+        if uhr and not e["bis"] and int(uhr[1]) < 24 and int(uhr[3] or 0) < 24:
+            von_ = datetime(tag_.year, tag_.month, tag_.day, int(uhr[1]), int(uhr[2] or 0), tzinfo=berlin)
+            ende = von_.replace(hour=int(uhr[3]), minute=int(uhr[4] or 0)) if uhr[3] else von_ + timedelta(hours=2)
+            if ende <= von_:
+                ende += timedelta(days=1)
+            aus_ += [f"DT{k}:{z.astimezone(ZoneInfo('UTC')):%Y%m%dT%H%M%SZ}" for k, z in (("START", von_), ("END", ende))]
+        else:
+            aus_ += [f"DTSTART;VALUE=DATE:{tag_:%Y%m%d}", f"DTEND;VALUE=DATE:{bis_ + timedelta(days=1):%Y%m%d}"]
+        aus_ += ["SUMMARY:" + klar(e["titel"]), "LOCATION:" + klar(", ".join(x for x in (e["adresse"], f"{e['plz']} {e['ort']}".strip()) if x)),
+                 "DESCRIPTION:" + klar("\n".join(x for x in (e["zeit"], f"{e['minuten']} Min. Fahrt", e["link"]) if x)), "END:VEVENT"]
+    aus_.append("END:VCALENDAR")
+    gefaltet = []
+    for z in aus_:  # Zeilen dürfen höchstens 75 Bytes lang sein, der Rest kommt eingerückt darunter
+        stueck = ""
+        for c in z:
+            if len((stueck + c).encode()) > 74:
+                gefaltet.append(stueck)
+                stueck = " "
+            stueck += c
+        gefaltet.append(stueck)
+    return "\r\n".join(gefaltet) + "\r\n", 200, {"Content-Type": "text/calendar; charset=utf-8", "Cache-Control": "private, max-age=900"}
+
+
+TIPP_UMKREIS = 10     # km Luftlinie zwischen Event und Ausflugsziel
+
+
+def ausflug_tipps(e, anzahl_=3):
+    """Ausflugsziele in der Nähe eines Events, die an dem Tag gerade offen sind; die nächsten zuerst."""
+    hier = quellen.lage(e["plz"], e["ort"])
+    if not hier:
+        return []
+    tag_, treffer = date.fromisoformat(max(e["datum"], heute().isoformat())), []
+    for a in db().execute(AUSFLUG_SQL).fetchall():
+        m = re.search(r"\b\d{5}\b", a["adresse"] or "")
+        dort = quellen.lage(m[0] if m else "", a["ort"])
+        km = quellen.entfernung(hier, dort) if dort else 999
+        if km <= TIPP_UMKREIS and not ausflug_status(a, tag_):
+            treffer.append((round(km), a["name"], a))
+    return [(km, a) for km, _, a in sorted(treffer, key=lambda t: t[:2])[:anzahl_]]
+
+
+ERINNERN_TAGE = 3     # so viele Tage vor einem gemerkten Event kommt die Nachricht
+
+
+def events_erinnern():
+    """Gemerkte Events: eine Nachricht ein paar Tage vorher, jede nur einmal. Eingeplante haben ihre eigenen Erinnerungen."""
+    gesendet = 0
+    for e in db().execute("SELECT * FROM event WHERE gemerkt = 1 AND aus = 0 AND erinnert IS NULL AND veranstaltung_id IS NULL"
+                          " AND datum BETWEEN ? AND ? ORDER BY datum",
+                          (heute().isoformat(), (heute() + timedelta(days=ERINNERN_TAGE)).isoformat())).fetchall():
+        text = "\n".join(t for t in (f"{zeitraum(e)} ({abstand(e['datum'])})" + (f", {e['zeit']}" if e["zeit"] else ""),
+                                     f"{', '.join(x for x in (e['adresse'], e['ort']) if x)} – {e['minuten']} Min. Fahrt",
+                                     f"Wetter: {wetter()[e['datum']]}" if e["datum"] in wetter() else "") if t)
+        if push(f"Gemerkt: {e['titel']}", text, f"{BASE_URL}/e/{e['id']}" if BASE_URL else None):
+            db().execute("UPDATE event SET erinnert = ? WHERE id = ?", (heute().isoformat(), e["id"]))
+            db().commit()
+            gesendet += 1
+    return gesendet
+
+
 @app.route("/events")
 def events():
     f = {"zeit": request.args.get("zeit", "4w"), "kat": [k for k in quellen.KATEGORIEN if k in request.args.getlist("kat")],
-         "fahrzeit": request.args.get("fahrzeit", 0, type=int)}
+         "fahrzeit": request.args.get("fahrzeit", 0, type=int),
+         "wo": request.args.get("wo") if request.args.get("wo") in WETTER else ""}
     f["zeit"] = f["zeit"] if f["zeit"] in EVENT_ZEITRAUM else "4w"
 
     def filter_url(**neu):
         """Adresse mit einem geänderten Filter; die anderen bleiben, wie sie sind."""
         g = {**f, **neu}
-        return url_for("events", zeit=g["zeit"], fahrzeit=g["fahrzeit"] or None, kat=g["kat"] or None)
+        return url_for("events", zeit=g["zeit"], fahrzeit=g["fahrzeit"] or None, wo=g["wo"] or None, kat=g["kat"] or None)
 
     von, bis = heute(), None
     if f["zeit"] == "we":
@@ -1934,6 +2054,8 @@ def events():
     elif f["zeit"] == "4w":
         bis = von + timedelta(days=28)
     alle = events_liste(von, bis, "", f["fahrzeit"])
+    if f["wo"]:
+        alle = [e for e in alle if quellen.drinnen(e) == f["wo"]]
     je_art = {k: sum(e["kategorie"] == k for e in alle) for k in quellen.KATEGORIEN}
     if f["kat"]:
         alle = [e for e in alle if e["kategorie"] in f["kat"]]
@@ -1942,7 +2064,8 @@ def events():
         if not dauerlaeufer(e):
             tage.setdefault(max(e["datum"], von.isoformat()), []).append(e)
     status = events_status()
-    return render_template("events.html", f=f, zeitraeume=EVENT_ZEITRAUM, filter_url=filter_url, je_art=je_art, tage=sorted(tage.items()),
+    return render_template("events.html", f=f, zeitraeume=EVENT_ZEITRAUM, filter_url=filter_url, je_art=je_art,
+                           wetter_tage=wetter(), kalender=kalender_adresse(), tage=sorted(tage.items()),
                            lange=[e for e in alle if dauerlaeufer(e)], anzahl=len(alle),
                            gemerkt=[e for e in events_liste(heute()) if e["gemerkt"]],
                            status=status, fehler=[n for n, s in status.items() if s.get("fehler")],
@@ -1972,7 +2095,8 @@ def events_abrufen():
 def event(eid):
     e = event_oder_404(eid)
     vorlagen = db().execute("SELECT * FROM vorlage ORDER BY name").fetchall()
-    return render_template("event.html", e=e, vorlagen=vorlagen, tag_vorschlag=max(e["datum"], heute().isoformat()))
+    return render_template("event.html", e=e, vorlagen=vorlagen, tipps=ausflug_tipps(e), wetter_tage=wetter(), wo=quellen.drinnen(e),
+                           tag_vorschlag=max(e["datum"], heute().isoformat()))
 
 
 @app.route("/e/<int:eid>/merken", methods=["POST"])
@@ -2008,7 +2132,7 @@ def event_einplanen(eid):
     return redirect(url_for("veranstaltung", vid=cur.lastrowid))
 
 
-VORMERKEN = ("burg", "boerse", "street", "licht", "gaming", "fahrzeug", "tiere")  # dafür plant man auch länger im Voraus
+VORMERKEN = ("burg", "boerse", "street", "licht", "gaming", "fahrzeug", "tiere", "offen", "saison", "zirkus")  # dafür plant man auch länger im Voraus
 
 
 def events_wochenuebersicht():
@@ -2027,8 +2151,8 @@ def events_wochenuebersicht():
                 passend.append(e)
         if passend:
             zeilen_ = [f"– {WOCHENTAGE[date.fromisoformat(max(e['datum'], freitag.isoformat())).weekday()]} "
-                       f"{e['titel'][:70]}, {e['ort']} ({e['minuten']} Min.)" for e in passend[:4]]
-            mehr = f"\n  + {len(passend) - 4} weitere" if len(passend) > 4 else ""
+                       f"{e['titel'][:70]}, {e['ort']} ({e['minuten']} Min.)" for e in passend[:3]]
+            mehr = f"\n  + {len(passend) - 3} weitere" if len(passend) > 3 else ""
             teile.append(f"{name}:\n" + "\n".join(zeilen_) + mehr)
     seit = (heute() - timedelta(days=7)).isoformat()
     vormerken = [e for e in events_liste(sonntag + timedelta(days=1), heute() + timedelta(days=70))
@@ -2038,7 +2162,14 @@ def events_wochenuebersicht():
             f"– {date.fromisoformat(e['datum']):%d.%m.} {e['titel'][:70]}, {e['ort']}" for e in vormerken[:5]))
     if not teile:
         return False
-    if push(f"Wochenende {freitag:%d.%m.}–{sonntag:%d.%m.}", "\n\n".join(teile),
+    vorhersage = [f"{WOCHENTAGE[t.weekday()]} {wetter()[t.isoformat()]}" for t in (freitag, freitag + timedelta(days=1), sonntag)
+                  if t.isoformat() in wetter()]
+    if vorhersage:
+        teile.insert(0, "Wetter: " + " · ".join(vorhersage))
+    text = "\n\n".join(teile)
+    while len(text.encode()) > 3800:  # ntfy macht aus Nachrichten über 4096 Bytes einen Dateianhang
+        text = text[:-60].rsplit("\n", 1)[0] + "\n…"
+    if push(f"Wochenende {freitag:%d.%m.}–{sonntag:%d.%m.}", text,
             f"{BASE_URL}/events?zeit=we" if BASE_URL else None):
         stand_setzen("events_gemeldet", woche)
         db().commit()
@@ -2757,20 +2888,23 @@ document.getElementById("datum").addEventListener("change", e => {
     {% for k, t in zeitraeume.items() %}{{ wahl(t, filter_url(zeit=k), f.zeit == k) }}{% endfor %}</div></div>
   <div class="filter"><span class="klein">Entfernung</span><div class="chips">
     {% for m in (15, 30, 45, 0) %}{{ wahl('bis ' ~ (m or 60) ~ ' Min.', filter_url(fahrzeit=m), f.fahrzeit == m) }}{% endfor %}</div></div>
+  <div class="filter"><span class="klein">Wo</span><div class="chips">
+    {% for k, t in (('', 'egal'), ('drinnen', 'drinnen'), ('draussen', 'draußen')) %}{{ wahl(t, filter_url(wo=k), f.wo == k) }}{% endfor %}</div></div>
   <div class="filter"><span class="klein">Art (mehrere möglich)</span><div class="chips">
     {{ wahl('alle', filter_url(kat=[]), not f.kat) }}
-    {% for k, t in event_kategorien.items() %}{% set an = k in f.kat %}{{ wahl(t ~ ' ' ~ je_art[k], filter_url(kat=(f.kat|reject('equalto', k)|list) if an else f.kat + [k]), an) }}{% endfor %}</div></div>
+    {% for k, t in event_kategorien.items() %}{% set an = k in f.kat %}{% if an or je_art[k] %}{{ wahl(t ~ ' ' ~ je_art[k], filter_url(kat=(f.kat|reject('equalto', k)|list) if an else f.kat + [k]), an) }}{% endif %}{% endfor %}</div></div>
   <p class="klein" style="margin:.5rem 0 0">{{ anzahl }} {{ 'Termin' if anzahl == 1 else 'Termine' }}</p>
   {% if laeuft %}<p class="klein" style="margin-top:.5rem">Der erste Abruf dauert etwa 15 Minuten, danach geht es schneller. Seite später neu laden.</p>{% endif %}
   {% if fehler %}<p class="dringend">Zuletzt nicht lesbar: {{ fehler|join(', ') }} – die bisherigen Termine bleiben stehen.</p>{% endif %}
 </div>
 
 {% if gemerkt %}
-<div class="karte"><h2>Gemerkt</h2><ul class="liste">{% for e in gemerkt %}{{ zeile(e, True) }}{% endfor %}</ul></div>
+<div class="karte"><h2>Gemerkt</h2><ul class="liste">{% for e in gemerkt %}{{ zeile(e, True) }}{% endfor %}</ul>
+  <p class="klein" style="margin-top:.5rem">Drei Tage vorher kommt eine Erinnerung aufs Handy.</p></div>
 {% endif %}
 
 {% for tag_, liste in tage %}
-<div class="karte"><h2>{{ tag_|tag }} <span class="meta" style="font-weight:normal">{{ tag_|abstand }}</span></h2>
+<div class="karte"><h2>{{ tag_|tag }} <span class="meta" style="font-weight:normal">{{ tag_|abstand }}{% if tag_ in wetter_tage %} · {{ wetter_tage[tag_] }}{% endif %}</span></h2>
   <ul class="liste">{% for e in liste %}{{ zeile(e) }}{% endfor %}</ul></div>
 {% else %}
 {% if not lange %}<div class="karte"><p class="leer">{{ 'Nichts gefunden – andere Filter probieren.' if zuletzt else 'Noch nichts abgerufen – „Aktualisieren“ antippen.' }}</p></div>{% endif %}
@@ -2788,6 +2922,13 @@ document.getElementById("datum").addEventListener("change", e => {
   <li><a class="text" href="{{ url_for('events_staedte') }}">Stadtkalender im Umkreis ›</a></li>
   </ul></details>
 {% endif %}
+<details class="karte"><summary>Gemerkte Events im Handykalender</summary>
+  <p class="klein">Einmal abonnieren, danach erscheinen gemerkte Events von selbst im Kalender. Bis eine Änderung ankommt, können je nach Kalender-App einige Stunden vergehen.</p>
+  <div class="aktionen"><a class="knopf" href="{{ kalender|replace('https://', 'webcal://') }}">Am iPhone oder Mac abonnieren</a></div>
+  <p class="klein">Google Kalender (geht nur am PC): „Weitere Kalender“ › „Per URL“ und diese Adresse einfügen. Nicht weitergeben, wer sie kennt, sieht deine gemerkten Events:</p>
+  <input readonly value="{{ kalender }}" onclick="this.select()" aria-label="Kalender-Adresse">
+</details>
+<p class="klein">„drinnen“ und „draußen“ sind aus Titel und Veranstaltungsort geschätzt; was unklar ist, erscheint nur unter „egal“. Wetter für Gernsheim von <a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">Open-Meteo</a>.</p>
 <p class="klein">Fahrzeiten ab Gernsheim ohne Stau. Wird donnerstags um 8 Uhr aktualisiert, danach kommt die Wochenübersicht. Vor dem Losfahren kurz beim Veranstalter prüfen.</p>
 {% endblock %}""",
 
@@ -2814,7 +2955,8 @@ document.getElementById("datum").addEventListener("change", e => {
   <h2>{{ e.titel }}</h2>
   <p><strong>{{ e|zeitraum }}</strong>{% if e.zeit %} · {{ e.zeit }}{% endif %}</p>
   <p>{% if e.adresse %}{{ e.adresse }}, {% endif %}{{ e.plz }} {{ e.ort }}</p>
-  <div class="chips"><span class="chip">{{ event_kategorien[e.kategorie] }}</span><span class="chip">{{ e.minuten }} Min.</span></div>
+  <div class="chips"><span class="chip">{{ event_kategorien[e.kategorie] }}</span><span class="chip">{{ e.minuten }} Min.</span>{% if wo %}<span class="chip">wohl {{ wetter[wo] }}</span>{% endif %}</div>
+  {% if e.datum in wetter_tage %}<p>Wetter: {{ wetter_tage[e.datum] }}</p>{% endif %}
   {% if e.text %}<p class="notiz">{{ e.text }}{{ ' …' if e.text|length == 600 }}</p>{% endif %}
   <p class="klein">Quelle: {{ e.quelle }}</p>
   <div class="aktionen" style="margin-top:.7rem">
@@ -2835,6 +2977,13 @@ document.getElementById("datum").addEventListener("change", e => {
   </div>
   <button>Als Veranstaltung übernehmen</button>
 </form>
+{% endif %}
+
+{% if tipps %}
+<div class="karte"><h2>In der Nähe</h2>
+  <p class="klein">Aus deinen Ausflügen, falls ihr es verbinden wollt:</p>
+  <ul class="liste">{% for km, a in tipps %}<li><a class="text" href="{{ url_for('ausflug', aid=a.id) }}">{{ a.name }}
+    <span class="klein">{{ a.kategorie }} · {{ a.ort }} · {{ 'im selben Ort' if km < 2 else 'ca. ' ~ km ~ ' km' }}{% if a.wetter %} · {{ wetter[a.wetter] }}{% endif %}</span></a></li>{% endfor %}</ul></div>
 {% endif %}
 
 <div class="aktionen">
@@ -3002,6 +3151,7 @@ if __name__ == "__main__":
         with app.app_context():
             print(f"{reihen_fortsetzen()} Folgetermin(e) angelegt.")
             erinnern()
+            print(f"{events_erinnern()} Event-Erinnerung(en) gesendet.")
             if events_faellig():
                 events_holen()
             events_wochenuebersicht()

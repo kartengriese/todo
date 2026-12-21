@@ -7,6 +7,7 @@ Regeln beim Abruf: robots.txt wird beachtet, zwischen zwei Anfragen liegt eine P
 eine Woche lang zwischengespeichert.
 """
 import json
+import math
 import os
 import re
 import time
@@ -24,7 +25,8 @@ MAX_ALTER = 5         # Kindertheater „(7+)“ erst ab mehr als diesem Alter w
 
 KATEGORIEN = {"feste": "Feste & Märkte", "burg": "Burg & Mittelalter", "familie": "Familie & Kinder",
               "boerse": "Börsen & Messen", "floh": "Flohmarkt", "street": "Streetfood & Grillen", "tiere": "Bauernhof & Tiere",
-              "licht": "Lichter & Feuerwerk", "gaming": "Gaming & Wrestling", "fahrzeug": "Oldtimer & Dampfloks"}
+              "licht": "Lichter & Feuerwerk", "gaming": "Gaming & Wrestling", "fahrzeug": "Oldtimer & Dampfloks",
+              "wein": "Weinfeste", "offen": "Tag der offenen Tür", "saison": "Kürbis, Drachen, Ostern", "zirkus": "Zirkus & Freizeitparks"}
 
 
 # ---------------------------------------------------------------- Holen
@@ -145,6 +147,38 @@ def fahrzeit(plz, ort, titel="", nur_hessen=False):
     return None
 
 
+def lage(plz, ort):
+    """(Breite, Länge) eines Ortes im Umkreis oder None."""
+    if plz in ORTE["lage"]:
+        return ORTE["lage"][plz]
+    n = norm(re.split(r"[-/]", ort or "")[0]) if norm(ort or "") not in ORTE["ortslage"] else norm(ort)
+    return ORTE["ortslage"].get(n)
+
+
+def entfernung(a, b):
+    """Luftlinie in km (auf unsere kurzen Strecken genau genug)."""
+    return math.hypot((a[0] - b[0]) * 111.2, (a[1] - b[1]) * 111.2 * math.cos(math.radians(a[0])))
+
+
+_DRIN = re.compile(r"halle\b|\w+halle\b|museum|theater|bürgerhaus|biblio|bücherei|gemeindehaus|gemeindezentrum|pfarr|kirche|\bsaal|schule\b|rathaus|"
+                   r"messegelände|messe |hotel|arena|forum\b|kulturhaus|kulturzentrum|vereinsheim|bürgerzentrum|indoor|jugendhaus|"
+                   r"kino|stadthaus|haus der|familienzentrum|eissporthalle", re.I)
+_DRAUSSEN = re.compile(r"markt\b|platz\b|park\b|garten\b|wald\b|\bsee\b|ufer|wiese|gelände|altstadt|innenstadt|\bburg|schloss|straße.*fest|"
+                       r"umzug|drachen|ballon|feuer|kerb\b|kerwe\b|kirmes|kirchweih|\w*fest\b|street|flohm|hofflohm|hoftag|lichter", re.I)
+
+
+def drinnen(e):
+    """'drinnen', 'draussen' oder '' (steht nirgends) – geschätzt aus Titel, Veranstaltungsort und Art."""
+    titel, platz = e["titel"], e["adresse"] or ""
+    if _DRIN.search(f"{titel} {platz} "):
+        return "drinnen"
+    if e["kategorie"] in ("boerse", "gaming", "zirkus") and not re.search(r"freizeitpark|plopsaland|holiday", titel, re.I):
+        return "drinnen"
+    if e["kategorie"] in ("burg", "street", "fahrzeug", "wein", "licht", "floh") or _DRAUSSEN.search(f"{titel} {platz}"):
+        return "draussen"
+    return ""
+
+
 HESSEN = sorted(ORTE["hessen"], key=len)
 REGIONEN = {p[:2] for p in ORTE["plz"]}
 
@@ -186,6 +220,13 @@ _FAHRZEUG = re.compile(r"oldtimer|youngtimer|tra[kc]tor|schlepper|bulldog|us[- ]
                        r"veterama|teilemarkt|flugtag|flugplatzfest", re.I)
 _TIERE = re.compile(r"hoftag|bauernhof|offene\w* (hof|stall)|\b(schaf|alm|vieh|ziegen)\w*(abtrieb|schur|fest|tag|markt)|pferde(markt|tag|fest)|"
                     r"tier(tag|fest|park|garten)|tag der tiere|streichelzoo|kleintier|geflügel|wildpark|\bim zoo\b|zoofest|vivarium|lämmertag", re.I)
+_ZIRKUS = re.compile(r"(zirkus|circus|cirque)(?!\w*[- ]?(projekt|workshop|kurs|schule|ag\b|woche))|freizeitpark|plopsaland|holiday park", re.I)
+_WEIN = re.compile(r"wein(fest|markt|tage|woche|kerwe|kerb|dorf|lounge|sommer|blüten|herbst)|winzer(fest|hof)|federwei[sß]|woifescht?|woifeschd|"
+                   r"schoppetage|(hoffest|hofkerb).*wein|wein.*(hoffest|\bfest\b)", re.I)
+_OFFEN = re.compile(r"tag(e)? der offenen\b|offene tür|tag des offenen denkmal", re.I)
+_OFFEN_NIE = re.compile(r"schul|gymnas|kita\b|kindergarten|kindertag|universit|hochschul|kolleg|klinik|praxis", re.I)
+_SAISON = re.compile(r"kürbis|halloween|drachen(fest|steigen|tag|flug)|ballon(fest|glüh|treff)|oster(markt|fest|feuer|brunnen|eier|ausstellung)|"
+                     r"erntedank|erntefest|apfel(fest|markt|tag)|kelterfest|kartoffelfest|spargelfest|maibaum", re.I)
 _KINDER = re.compile(r"\bkind(er|s|ern)?\b|kinder\w+|famili|puppen|kasper|märchen|mitmach|bastel|laternenumzug|weihnachtsmann|"
                      r"nikolaus|osterhase|ostereier|tabaluga|pumuckl|bilderbuch|\d\+ monate", re.I)
 _FEST = re.compile(r"markt\b|märkte?\b|\w*fest\b|\w*feste\b|festival|kerb\b|kerwe|kirmes|kirchweih|jahrmarkt|umzug|"
@@ -219,12 +260,19 @@ def einordnen(titel, ort="", art="", standard=""):
         if jahre > MAX_ALTER:
             return ""
         kinder = True
+    if _ZIRKUS.search(titel):
+        return "zirkus"
+    if _OFFEN.search(titel) and _OFFEN_NIE.search(titel):
+        return ""
+    if _WEIN.search(titel) and not re.search(r"weinprobe|verkostung|wanderung|konzert", titel, re.I):
+        return "wein"
     if _BURG.search(titel) and not _KULTUR.search(titel):
         return "burg"
     if _KULTUR.search(titel) and not kinder:
         return ""
     if not re.search(r"umzug|weihnacht|advent|markt der 1000", titel, re.I) or re.search(r"dampf(lok|zug)", titel, re.I):
-        for muster, kat in ((_STREET, "street"), (_LICHT, "licht"), (_FAHRZEUG, "fahrzeug"), (_TIERE, "tiere")):
+        for muster, kat in ((_STREET, "street"), (_LICHT, "licht"), (_FAHRZEUG, "fahrzeug"), (_TIERE, "tiere"),
+                            (_OFFEN, "offen"), (_SAISON, "saison")):
             if muster.search(titel):
                 return kat
     fest = bool(_FEST.search(titel)) or "jahrmärkte" in art.casefold()
@@ -636,7 +684,7 @@ def marktkalender(holen, heute):
     gruppen, seiten = {}, 0
     for basis, art, standard in [("kunsthandwerker", a, k) for a, k in (
             ("street-food-markt", "street"), ("mittelaltermarkt", "burg"), ("festivals-feste", "feste"), ("stadtfest", "feste"),
-            ("bauernmarkt", "feste"), ("ostermarkt", "feste"), ("weinfest", "feste"))] + [("flohmarkt", "oldtimer-treffen-teilemarkt", "fahrzeug")]:
+            ("bauernmarkt", "feste"), ("ostermarkt", "feste"), ("weinfest", "wein"))] + [("flohmarkt", "oldtimer-treffen-teilemarkt", "fahrzeug")]:
         try:
             s = suppe(holen(f"https://meine-{basis}-termine.de/veranstaltungsarten/{art}/plz-gebiet/6"))
         except urllib.error.HTTPError as fehler:

@@ -165,8 +165,12 @@ Speyer=speyer.de/de/veranstaltungen/
 FESTE = {"Groß-Rohrheim": [
     ("Maimarkt", date(2027, 5, 22), date(2027, 5, 23), "https://www.gross-rohrheim.de/freizeit-kultur/veranstaltungen/veranstaltungskalender/langfristige-termine"),
     ("Kirchweih", date(2027, 8, 21), None, "https://www.gross-rohrheim.de/freizeit-kultur/veranstaltungen/kirchweih")],
-    "Frankfurt": [("Winterlichter im Palmengarten", date(2026, 12, 5), date(2027, 1, 10), "https://www.palmengarten.de")],
-    "Mannheim": [("Winterlichter im Luisenpark", date(2027, 1, 1), date(2027, 2, 14), "https://www.luisenpark.de/veranstaltungen/kalender"),
+    "Haßloch": [("Plopsaland Deutschland: Grand Opening zum Saisonstart", date(2027, 3, 20), None, "https://www.plopsa.com/de/plopsaland-deutschland")],
+    "Frankfurt": [("Great Christmas Circus", date(2026, 12, 5), date(2027, 1, 3), "https://www.eventim.de/city/frankfurt-6/freizeit-7/zirkus-42/"),
+                  ("Cirque du Soleil: OVO (Festhalle)", date(2027, 4, 7), date(2027, 4, 8), "https://www.eventim.de/city/frankfurt-6/freizeit-7/zirkus-42/"),
+                  ("Winterlichter im Palmengarten", date(2026, 12, 5), date(2027, 1, 10), "https://www.palmengarten.de")],
+    "Mannheim": [("Mannheimer Weihnachtscircus", date(2026, 12, 19), date(2027, 1, 6), "https://www.eventim.de/city/mannheim-1634/freizeit-7/zirkus-42/"),
+                 ("Winterlichter im Luisenpark", date(2027, 1, 1), date(2027, 2, 14), "https://www.luisenpark.de/veranstaltungen/kalender"),
                  ("AnimagiC (Anime-Convention)", date(2027, 7, 30), date(2027, 8, 1), "https://www.animagic.de")],
     "Wiesbaden": [("Connichi (Anime-Convention)", date(2027, 9, 3), date(2027, 9, 5), "https://www.connichi.de")]}
 
