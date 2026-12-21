@@ -151,7 +151,7 @@ def ort_im_titel(titel):
 _NIE = re.compile(r"wochenmarkt|abgesagt|verlegt:|vorverkauf|tribute|jugendtreff|gamingclub|ü ?30|ue30|ü ?50|disco\b|"
                   r"gottesdienst|gedenk|krimidinner|braukurs", re.I)
 _KULTUR = re.compile(r"konzert|kabarett|comedy|lesung|vortrag|weinprobe|verkostung|tasting|vernissage|führung|"
-                     r"rundgang|spaziergang|stadtrundfahrt|ausstellung|sinfonie|orchester|big[- ]band|party\b|"
+                     r"rundgang|spaziergang|stadtrundfahrt|ausstellung|sinfonie|orchester|oratorium|big[- ]band|party\b|"
                      r"stammtisch|workshop|seminar|walk\b", re.I)
 _BOERSE = re.compile(r"(?<!bier)(?<!wein)börse|\bmesse\b|modellbahn|modellauto|spielzeugmarkt|schallplatten|sammlermarkt|"
                      r"tauschtag|card ?show|sammelkarten|pok[eé]mon|\btcg\b|comic|convention", re.I)
@@ -159,7 +159,7 @@ _FLOH = re.compile(r"floh|trödel|antikmarkt|antik-|\bbasar|kindersachen|hoffloh
 _BURG = re.compile(r"mittelalter|ritter|burg- und|burgfest|burgweihnacht|burgmarkt|schlossfest|schlossweihnacht|schlossmarkt|"
                    r"historisch\w* (markt|fest|spektakel|weihnachtsmarkt)|spectaculum|spektakulum|gaukler|wikinger", re.I)
 _BURG_ORT = re.compile(r"\b(Burg|Burgruine|Burghof|Schloss|Schloß|Schlosshof|Schlosspark|Veste|Festung)\b(?!-)")
-_KINDER = re.compile(r"\bkind(er|s|ern)?\b|kinder\w+|famili|puppen|kasper|märchen|mitmach|laternenumzug|weihnachtsmann|"
+_KINDER = re.compile(r"\bkind(er|s|ern)?\b|kinder\w+|famili|puppen|kasper|märchen|mitmach|bastel|laternenumzug|weihnachtsmann|"
                      r"nikolaus|osterhase|ostereier|tabaluga|pumuckl|bilderbuch|\d\+ monate", re.I)
 _FEST = re.compile(r"markt\b|märkte?\b|\w*fest\b|\w*feste\b|festival|kerb\b|kerwe|kirmes|kirchweih|jahrmarkt|umzug|"
                    r"fastnacht|fasching|fassenacht|rosenmontag|weihnacht|advent|winzer|hoftag|tag der offenen|"
@@ -467,17 +467,19 @@ def _naechstes(tag, monat, bezug):
 def hessenschau(holen, heute):
     """hessenschau.de: jede Woche ein Artikel 'Flohmärkte, Märkte und Feste in Hessen'."""
     uebersicht = holen("https://www.hessenschau.de/freizeit/flohmaerkte-122.html")
-    links = {}
+    links = set()  # je Woche evtl. mehrere: der Artikel und ein Videobeitrag ohne Liste
     for u, jahr, woche in re.findall(r"(https://www\.hessenschau\.de/freizeit/[^\"'\s]*?veranstaltungstipps-(\d\d)(\d\d)kw-\d+\.html)",
                                      uebersicht):
-        links[(2000 + int(jahr), int(woche))] = u
+        links.add((2000 + int(jahr), int(woche), u))
     if not links:
         raise ValueError("keine Wochenübersicht gefunden")
     jetzt = tuple(heute.isocalendar()[:2])
     liste = []
-    for (jahr, woche), u in sorted(links.items()):
-        if (jahr, woche) >= jetzt:
-            liste += hessenschau_artikel(holen(u), date.fromisocalendar(jahr, woche, 1), u)
+    aktuell = [l for l in sorted(links) if l[:2] >= jetzt]
+    for jahr, woche, u in aktuell:
+        liste += hessenschau_artikel(holen(u), date.fromisocalendar(jahr, woche, 1), u)
+    if aktuell and not liste:  # auch Termine außerhalb des Umkreises zählen hier (als None)
+        raise ValueError("keine Termine im Artikel – hat sich der Aufbau geändert?")
     return liste
 
 
