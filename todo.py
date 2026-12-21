@@ -2042,6 +2042,8 @@ def events():
          "wo": request.args.get("wo") if request.args.get("wo") in WETTER else ""}
     f["zeit"] = f["zeit"] if f["zeit"] in EVENT_ZEITRAUM else "4w"
 
+    session["events_filter"] = request.query_string.decode()[:300]  # damit „‹ Events“ zur gefilterten Liste zurückführt
+
     def filter_url(**neu):
         """Adresse mit einem geänderten Filter; die anderen bleiben, wie sie sind."""
         g = {**f, **neu}
@@ -2095,7 +2097,8 @@ def events_abrufen():
 def event(eid):
     e = event_oder_404(eid)
     vorlagen = db().execute("SELECT * FROM vorlage ORDER BY name").fetchall()
-    return render_template("event.html", e=e, vorlagen=vorlagen, tipps=ausflug_tipps(e), wetter_tage=wetter(), wo=quellen.drinnen(e),
+    zurueck_ = url_for("events") + ("?" + session["events_filter"] if session.get("events_filter") else "")
+    return render_template("event.html", e=e, zurueck_=zurueck_, vorlagen=vorlagen, tipps=ausflug_tipps(e), wetter_tage=wetter(), wo=quellen.drinnen(e),
                            tag_vorschlag=max(e["datum"], heute().isoformat()))
 
 
@@ -2113,7 +2116,7 @@ def event_aus(eid):
     e = event_oder_404(eid)
     db().execute("UPDATE event SET aus = ?, gemerkt = 0 WHERE titel = ? AND ort = ?", (0 if e["aus"] else 1, e["titel"], e["ort"]))
     db().commit()
-    return zurueck_zu(url_for("events")) if not e["aus"] else redirect(url_for("event", eid=eid))
+    return zurueck_zu(url_for("events") + "?" + session.get("events_filter", "")) if not e["aus"] else redirect(url_for("event", eid=eid))
 
 
 @app.route("/e/<int:eid>/einplanen", methods=["POST"])
@@ -2132,7 +2135,7 @@ def event_einplanen(eid):
     return redirect(url_for("veranstaltung", vid=cur.lastrowid))
 
 
-VORMERKEN = ("burg", "boerse", "street", "licht", "gaming", "fahrzeug", "tiere", "offen", "saison", "zirkus")  # dafür plant man auch länger im Voraus
+VORMERKEN = ("burg", "boerse", "street", "licht", "gaming", "fahrzeug", "tiere", "offen", "saison", "zirkus", "kunst", "spiele", "wein")  # dafür plant man auch länger im Voraus
 
 
 def events_wochenuebersicht():
@@ -2950,7 +2953,7 @@ document.getElementById("datum").addEventListener("change", e => {
 "event.html": """{% extends "base.html" %}
 {% block titel %}{{ e.titel }}{% endblock %}
 {% block inhalt %}
-<h1><a href="{{ url_for('events') }}" style="color:inherit">‹ Events</a></h1>
+<h1><a href="{{ zurueck_ }}" style="color:inherit">‹ Events</a></h1>
 <div class="karte">
   <h2>{{ e.titel }}</h2>
   <p><strong>{{ e|zeitraum }}</strong>{% if e.zeit %} · {{ e.zeit }}{% endif %}</p>

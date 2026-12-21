@@ -201,8 +201,13 @@ def brauchbar(titel):
         return False
     if re.search(r"melden!?$|\bsind eingeladen|freuen wir|findet .* statt|dieser kategorie|alle veranstaltungen", titel, re.I):
         return False
+    return not nur_gattung(titel)
+
+
+def nur_gattung(titel):
+    """'Angebote für Kinder', 'Märkte und Messen': Überschrift einer Rubrik, keine Veranstaltung."""
     worte = ev.worte(titel).split()
-    return len(worte) == 1 and worte[0] in {"flohmarkt", "kerb", "kerwe", "volksfest"} or not set(worte) <= GATTUNG
+    return set(worte) <= GATTUNG and not (len(worte) == 1 and worte[0] in {"flohmarkt", "kerb", "kerwe", "volksfest"})
 
 
 def datum_lesen(text, heute):
@@ -445,6 +450,11 @@ def aus_liste(s, seite, heute):
         text = ev.sauber(block.get_text(" "))
         if eigen or len(text) <= 1500 and len({m[0] for m in DATUM.finditer(text)}) <= 3:
             stelle = text                                         # eigener Kasten je Termin
+            if not eigen and len({m[0] for m in DATUM.finditer(text)}) > 1 and not zeitraum_lesen(text, heute)[1]:
+                # mehrere Tage in einem kleinen Kasten: das Datum direkt vor dem Titel zählt, nicht das erste
+                davor = next((t for t in k.find_all_previous(string=DATUM)), None)
+                if davor is not None and block in davor.parents and zeitraum_lesen(str(davor), heute)[0]:
+                    text = stelle = str(davor)
             kaesten += 1
         else:                                                     # Liste mit Zwischenüberschriften: letztes Datum davor
             davor = []
@@ -590,6 +600,8 @@ def stadt_lesen(name, adresse, heute, bekannt=None):
             angaben["fehler"] = fehler or "Kalender lädt nur per JavaScript oder ist leer"
     termine = {}
     for titel, von, bis, zeit, ort, link in roh:
+        if nur_gattung(titel) and angaben["weg"] == "Liste" or re.fullmatch(r"(angebote|veranstaltung(en)?) .*", ev.worte(titel)):
+            continue
         t = ev.termin(titel, von, bis, zeit, name, "", ort, link)
         if t and (t["bis"] or t["datum"]) >= heute.isoformat():
             termine.setdefault((ev.worte(t["titel"]), t["datum"]), t)
