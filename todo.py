@@ -1739,13 +1739,22 @@ def display_json():
     if not display_schluessel_ok():
         return {"fehler": "kein Zugriff"}, 403
     from werkzeug.datastructures import MultiDict
+    tag = heute().isoformat()
     offen = db().execute(LISTE_SQL.format("", "v.datum IS NULL, v.datum, v.id"), ("",)).fetchall()
-    sendungen = db().execute("SELECT shop, status FROM sendung WHERE angekommen IS NULL ORDER BY datum DESC, id DESC LIMIT 5").fetchall()
+    # heute: Veranstaltungen mit Termin heute oder die gerade laufen (von–bis)
+    heute_liste = [v["titel"] for v in offen if v["datum"] and (v["datum"] == tag or (v["datum"] <= tag <= (v["bis"] or "")))]
+    naechste = als_naechstes(offen, 50)
+    faellig = [e for e in naechste if e["termin"] <= tag]
+    danach = [e for e in naechste if e["termin"] > tag][:4]
+    sendungen = db().execute("SELECT shop, status FROM sendung WHERE angekommen IS NULL ORDER BY datum DESC, id DESC LIMIT 6").fetchall()
     tipps, _ = vorschlaege(db().execute(AUSFLUG_SQL).fetchall(), ausflug_filter(MultiDict()), 0)
     t = tipps[0] if tipps else None
+    eintrag = lambda e: {"titel": e["v"]["titel"], "wann": abstand(e["termin"]), "art": e["art"], "offen": e["offen"],
+                         "dringend": bool(e["dringend"]), "schritte": e["schritte"][:4]}
     return {
-        "naechstes": [{"titel": e["v"]["titel"], "wann": abstand(e["termin"]), "dringend": bool(e["dringend"]),
-                       "offen": e["offen"], "art": e["art"]} for e in als_naechstes(offen, 5)],
+        "heute": heute_liste,
+        "faellig": [eintrag(e) for e in faellig],
+        "naechstes": [eintrag(e) for e in danach],
         "sendungen": [{"shop": r["shop"], "status": r["status"] or ""} for r in sendungen],
         "tipp": {"name": t["name"], "ort": t["ort"], "fahrzeit": t["fahrzeit"]} if t else None,
     }
