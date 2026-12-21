@@ -2135,7 +2135,7 @@ def event_einplanen(eid):
     return redirect(url_for("veranstaltung", vid=cur.lastrowid))
 
 
-VORMERKEN = ("burg", "boerse", "street", "licht", "gaming", "fahrzeug", "tiere", "offen", "saison", "zirkus", "kunst", "spiele", "wein")  # dafür plant man auch länger im Voraus
+VORMERKEN = ("burg", "boerse", "street", "licht", "gaming", "fahrzeug", "tiere", "offen", "saison", "zirkus", "kunst", "spiele", "wein", "wissen", "lauf")  # dafür plant man auch länger im Voraus
 
 
 def events_wochenuebersicht():

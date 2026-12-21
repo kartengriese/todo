@@ -28,7 +28,9 @@ KATEGORIEN = {"feste": "Feste & Märkte", "burg": "Burg & Mittelalter", "familie
               "licht": "Lichter & Feuerwerk", "gaming": "Gaming & Wrestling", "fahrzeug": "Oldtimer & Dampfloks",
               "wein": "Wein- & Bierfeste", "offen": "Tag der offenen Tür", "saison": "Kürbis, Drachen, Ostern", "zirkus": "Zirkus & Freizeitparks",
               "weihnacht": "Weihnachten & Advent", "fastnacht": "Fastnacht & Kinderfasching", "kunst": "Kunsthandwerk & Garten",
-              "spiele": "Spiele & LEGO", "shopping": "Verkaufsoffene Sonntage"}
+              "spiele": "Spiele & LEGO", "shopping": "Verkaufsoffene Sonntage",
+              "fussball": "Fußball", "natur": "Natur & Mitmachen", "wissen": "Wissen & Museum", "musik": "Musik im Freien",
+              "lauf": "Läufe & Radtage"}
 
 
 # ---------------------------------------------------------------- Holen
@@ -174,11 +176,11 @@ def drinnen(e):
     titel, platz = e["titel"], e["adresse"] or ""
     if _DRIN.search(f"{titel} {platz} "):
         return "drinnen"
-    if e["kategorie"] in ("boerse", "gaming", "zirkus", "spiele") and not re.search(r"freizeitpark|plopsaland|holiday", titel, re.I):
+    if e["kategorie"] in ("boerse", "gaming", "zirkus", "spiele", "wissen") and not re.search(r"freizeitpark|plopsaland|holiday", titel, re.I):
         return "drinnen"
     if e["kategorie"] == "fastnacht" and not re.search(r"umzug|zug\b|straße|gasse", titel, re.I):
         return "drinnen" if _KINDER.search(titel) else ""
-    if e["kategorie"] in ("burg", "street", "fahrzeug", "wein", "licht", "floh") or _DRAUSSEN.search(f"{titel} {platz}"):
+    if e["kategorie"] in ("burg", "street", "fahrzeug", "wein", "licht", "floh", "natur", "musik", "lauf") or _DRAUSSEN.search(f"{titel} {platz}"):
         return "draussen"
     return ""
 
@@ -203,7 +205,7 @@ _NIE = re.compile(r"wochenmarkt|abgesagt|verlegt:|vorverkauf|tribute|jugendtreff
                   r"(baum|bäume).{0,3}\s?(sammel|sammlung|abhol)|jugendfeuerwehr|brunch|dinner|menü|selbsthilfe|"
                   r"(h-moll|kfd|heilige|hl\.|latein\w*|krönungs|abend)[- ]?messe|kommunion|kreuzweg|segnung|segen\b|hochamt|\w*kurse?\b|kursstart|schnupperstart|"
                   r"ausschuss|kindergartenbeitr|kindergärten$|tagespflege|ehrungsabend|familienabende? d|kinderturnen|fastnachtsturnen|stammtisch|"
-                  r"lokale agenda|trauer|sportfest|meisterschaft|fu(ß|ss)ballturnier|rundgespräch|weihnachtsfeier\b|sammel-?aktion|tagesfahrt|"
+                  r"lokale agenda|trauer|sportfest|meisterschaft|rundgespräch|weihnachtsfeier\b|sammel-?aktion|tagesfahrt|"
                   r"kerweverein \w+$|versammlung|babymassage|krabbelgruppe|spielkreis", re.I)
 _KULTUR = re.compile(r"konzert|gospel|chormusik|chorfestival|instrumentalmusik|adventsmusik|weihnachtsblasen|livemusik|kabarett|comedy|lesung|vortrag|weinprobe|verkostung|tasting|vernissage|führung|"
                      r"rundgang|spaziergang|stadtrundfahrt|ausstellung|sinfonie|orchester|oratorium|big[- ]band|party\b|"
@@ -241,6 +243,23 @@ _KUNST = re.compile(r"kunsthandwerk|handwerkermarkt|töpfermarkt|keramikmarkt|st
                     r"(garten|pflanzen|blumen|stauden|kräuter)(markt|messe|tage|börse|lust|fest)", re.I)
 _SPIELE = re.compile(r"\blego\b|klemmbaustein|playmobil|brettspiel(?!abend|treff)|spiele(tag|fest|messe|wochenende)|tabletop", re.I)
 _SHOPPING = re.compile(r"verkaufsoffen|offener sonntag|(late[- ]night|mitternachts|moonlight)[- ]?shopping|einkaufsnacht", re.I)
+_FUSSBALL = re.compile(r"fu(ß|ss)ball(turnier|fest|tag|cup|golf)|fu(ß|ss)ball.*(turnier|cup)|hallen(masters|cup|turnier|kick)|budenzauber|"
+                       r"fan(fest|treffen|tag)\b|stadionfest|public viewing|"
+                       r"saisoner(ö|oe)ffnung.*(\b(sv|fc|fsv|tsv|svw|tsg)\b|eintracht|mainz 05|waldhof|lilien|fu(ß|ss)ball)|"
+                       r"(\b(sv|fc|fsv|tsv|svw|tsg)\b|eintracht|mainz 05|waldhof|lilien|fu(ß|ss)ball).*saisoner(ö|oe)ffnung", re.I)
+_NATUR = re.compile(r"waldtag|walderlebnis|waldpädagog|naturerlebnis|naturtag|naturpark|geopark|apfelernte|apfelsaft|apfelpress|streuobst|"
+                    r"\bimker|honig(tag|fest|markt)|bienen|bachforsch|bachtag|vogelstimmen|fledermaus|fledermäuse|storchen|kranich|wildkräuter|"
+                    r"kräuterwanderung|pilz(wanderung|exkursion|tag)|umwelttag|artenvielfalt|baumpflanz|\bnabu\b|kühkopf|gemarkungsrundgang", re.I)
+_WISSEN = re.compile(r"türöffner|museums(fest|tag|nacht)|nacht der (museen|wissenschaft|technik)|sternwarte|planetarium|sternenhimmel|"
+                     r"astronomie|wissenschafts(tag|fest|nacht|markt)|forscher(tag|fest|werkstatt)|experimentier|kinder-?uni|\bmint\b|"
+                     r"technik(tag|fest)|entdeckertag|kinder.*museum|museum.*(kinder|famili)|familienwerkstatt", re.I)
+_MUSIK = re.compile(r"umsonst (&|und) drau|open[- ]?air|f[êe]te de la musique|(kurpark|platz|promenaden|serenaden|park)konzert|sommerbühne|"
+                    r"musik (im|am|auf dem|in den) (park|garten|kurpark|schlosshof|marktplatz|platz|see|weinberg\w*)|musikalischer sommer|"
+                    r"straßenmusik|musikfest|jazz ?(fest|day|frühschoppen)", re.I)
+_LAUF = re.compile(r"autofrei|erlebnistag|rad(el)?(tag|sonntag|fest|erlebnis)|stadtradeln|marathon|(volks)?wandertag|"
+                   r"(?<!eis)(?<!ab)(?<!ver)(?<!kreis)(?<!um)(?<!zu)(?<!vor)(?<!ein)(?<!schuh)(?<!ski)(?<!lang)(?<!laternen)(?<!martins)(?<!martin)"
+                   r"(?<=[a-zäöüß]{4})lauf\b", re.I)
+_TROCKEN = re.compile(r"vortrag|seminar|workshop|ausstellung|lesung|exkurs|vernissage|probe\b", re.I)
 _KINDER = re.compile(r"\bkind(er|s|ern)?\b|kinder\w+|famili|puppen|kasper|märchen|mitmach|bastel|laternenumzug|weihnachtsmann|"
                      r"nikolaus|osterhase|ostereier|tabaluga|pumuckl|bilderbuch|\d\+ monate", re.I)
 _FEST = re.compile(r"markt\b|märkte?\b|\w*fest\b|\w*feste\b|festival|kerb\b|kerwe|kirmes|kirchweih|jahrmarkt|umzug|"
@@ -274,6 +293,10 @@ def einordnen(titel, ort="", art="", standard=""):
         if jahre > MAX_ALTER:
             return ""
         kinder = True
+    if _FUSSBALL.search(titel):
+        return "fussball"
+    if _LAUF.search(titel):
+        return "lauf"
     if _ZIRKUS.search(titel):
         return "zirkus"
     if _OFFEN.search(titel) and _OFFEN_NIE.search(titel):
@@ -284,6 +307,13 @@ def einordnen(titel, ort="", art="", standard=""):
         return "spiele"
     if _FASTNACHT.search(titel) and (kinder or not _KULTUR.search(titel)):
         return "fastnacht"
+    if _MUSIK.search(titel) and not _FAHRZEUG.search(titel):
+        return "musik"
+    if (kinder or not _TROCKEN.search(titel)) and not _WEIHNACHT.search(titel):
+        if _NATUR.search(titel):
+            return "natur"
+        if _WISSEN.search(titel):
+            return "wissen"
     if _BURG.search(titel) and not re.search(r"kino\b", titel, re.I) and not _KULTUR.search(titel):
         return "burg"
     if _KULTUR.search(titel) and not kinder:
