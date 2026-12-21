@@ -8,7 +8,7 @@ Dritter Reiter **Ausflüge**: Ziele für Ausflüge mit Kind (und ggf. Hund) im U
 
 Vierter Reiter **Pi**: Projekte rund um den Raspberry Pi (Display, Licht am Platz, Heizung, Sprachassistent, Pool). Funktionieren wie Veranstaltungen – To-Dos mit Unterpunkten, Notizen, Abschließen –, brauchen aber kein Datum und erscheinen nicht in der Übersicht. Bekommt ein Projekt einen Termin, kommen die Erinnerungen trotzdem. Die Startliste mit den Notizen aus den Chats steht in `pi_projekte_start.json` und wird nur einmal eingelesen.
 
-**Display** (`/display`): Station „todo“ des Schreibtisch-Displays (Raspberry Pi) – als Nächstes, Pakete unterwegs, Ausflugstipp; die Runde über alle Apps steckt im Skript der Seite (gleich wie in Kartenapp und Pokédex).
+**Display** (`/display.json`): Daten für das Schreibtisch-Display der Kartenapp (app.kartengriese.de/display) – als Nächstes, Pakete unterwegs, Ausflugstipp. Ohne Anmeldung, aber nur mit Schlüssel im Kopf `X-Display-Key` = `DISPLAY_SCHLUESSEL` aus `/etc/todo.env` (trägt das Deploy-Skript der Kartenapp ein, steht nicht im Repo).
 
 Eine Flask-Datei (`todo.py`), Daten in SQLite.
 
