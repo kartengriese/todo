@@ -2538,16 +2538,17 @@ html,body{height:100%;background:var(--bg);color:var(--text);font:clamp(14px,2.2
 <style>.grau{color:var(--grau)}.gruen{color:var(--gruen)}.liste li{white-space:normal}</style>
 <script>
 // ── Runde über alle Apps (gleiches Stück in Kartenapp, To-Do und Pokédex) ──────────────────────────
-// Adresse: …/display?runde=shop,videos,todo,pokemon&sek=30&station=shop
+// Adresse: …/display?runde=shop,videos,todo,pokemon,fotos&sek=30&station=shop
 // Nach `sek` Sekunden (oder beim Antippen) geht es zur nächsten Station, auch in die anderen Apps.
 const STATIONEN = {
   shop: "https://app.kartengriese.de/display",
   videos: "https://app.kartengriese.de/display",
+  fotos: "https://app.kartengriese.de/display",
   todo: "https://todo.kartengriese.de/display",
   pokemon: "https://pokemon.kartengriese.de/display.html",
 };
 const PARAM = new URLSearchParams(location.search);
-const RUNDE = (PARAM.get("runde") || "shop,videos,todo,pokemon").split(",").filter(s => STATIONEN[s]);
+const RUNDE = (PARAM.get("runde") || "shop,videos,todo,pokemon,fotos").split(",").filter(s => STATIONEN[s]);
 const SEK = Math.max(5, Number(PARAM.get("sek")) || 30);
 function rundeStarten(standard) {
   const station = RUNDE.includes(PARAM.get("station")) ? PARAM.get("station") : standard;
@@ -2564,6 +2565,7 @@ function rundeStarten(standard) {
     if (anteil >= 1) weiter();
   }, 250);
   document.addEventListener("click", weiter);
+  window.weiterZurNaechsten = weiter;   // z. B. wenn eine Station nichts zu zeigen hat
   const uhr = document.getElementById("uhr"), tick = () => {
     const d = new Date();
     uhr.innerHTML = d.toLocaleTimeString("de-DE", {hour: "2-digit", minute: "2-digit"}) +
