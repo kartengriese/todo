@@ -158,7 +158,7 @@ _BOERSE = re.compile(r"(?<!bier)(?<!wein)börse|\bmesse\b|modellbahn|modellauto|
 _FLOH = re.compile(r"floh|trödel|antikmarkt|antik-|\bbasar|kindersachen|hofflohm", re.I)
 _BURG = re.compile(r"mittelalter|ritter|burg- und|burgfest|burgweihnacht|burgmarkt|schlossfest|schlossweihnacht|schlossmarkt|"
                    r"historisch\w* (markt|fest|spektakel|weihnachtsmarkt)|spectaculum|spektakulum|gaukler|wikinger", re.I)
-_BURG_ORT = re.compile(r"\b(Burg|Burgruine|Burghof|Schloss|Schloß|Schlosshof|Schlosspark|Veste|Festung)\b(?!-)")
+_BURG_ORT = re.compile(r"\b(Burg|Burgruine|Schloss|Schloß|Schlosshof|Schlosspark|Veste|Festung)\b(?!-)")
 _KINDER = re.compile(r"\bkind(er|s|ern)?\b|kinder\w+|famili|puppen|kasper|märchen|mitmach|bastel|fahrtag|laternenumzug|weihnachtsmann|"
                      r"nikolaus|osterhase|ostereier|tabaluga|pumuckl|bilderbuch|\d\+ monate", re.I)
 _FEST = re.compile(r"markt\b|märkte?\b|\w*fest\b|\w*feste\b|festival|kerb\b|kerwe|kirmes|kirchweih|jahrmarkt|umzug|"
