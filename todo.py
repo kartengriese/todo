@@ -150,6 +150,12 @@ CREATE TABLE IF NOT EXISTS sendung_mail (
 );
 CREATE INDEX IF NOT EXISTS ix_sendung_mail_sendung ON sendung_mail(sendung_id);
 CREATE UNIQUE INDEX IF NOT EXISTS ix_sendung_mail_mid ON sendung_mail(message_id) WHERE message_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS sendung_nummer (
+    sendung_id INTEGER NOT NULL REFERENCES sendung(id) ON DELETE CASCADE,
+    nummer     TEXT NOT NULL,
+    PRIMARY KEY (sendung_id, nummer)
+);
+CREATE INDEX IF NOT EXISTS ix_sendung_nummer ON sendung_nummer(nummer);
 CREATE TABLE IF NOT EXISTS absender_ignoriert (adresse TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS stand (schluessel TEXT PRIMARY KEY, wert TEXT);
 CREATE TABLE IF NOT EXISTS ausflug (
@@ -1040,7 +1046,8 @@ STATUS = [
                                  r"in zustellung|zustellfahrzeug|out for delivery|arriving today", re.I)),
     ("Angekündigt", re.compile(r"kommt morgen|morgen\s+(\w+\s+){0,2}(zugestellt|geliefert)|voraussichtlich|angekündigt|"
                                r"zeitfenster|lieferfenster|zustellzeit|arriving (tomorrow|soon)|bald da", re.I)),
-    ("Versendet", re.compile(r"versandt|versendet|verschickt|unterwegs|auf dem weg|versandbestätigung|shipped|"
+    ("Versendet", re.compile(r"versandt|versendet|verschickt|unterwegs|auf dem weg|versandbestätigung|versandbenachrichtigung|"
+                             r"versandmitteilung|shipped|"
                              r"dispatched|on (its|the) way", re.I)),
 ]
 
@@ -1089,8 +1096,11 @@ class MailHtml(HTMLParser):
             self._knopf.append(" " + (a.get("alt") or ""))
         elif tag in ("br", "p", "div", "tr", "td", "li"):
             self.text.append("\n")
+        else:
+            self.text.append(" ")
 
     def handle_endtag(self, tag):
+        self.text.append(" ")
         if tag in ("style", "script", "head"):
             self._weg = max(self._weg - 1, 0)
         elif tag == "a" and self._href is not None:
@@ -1132,6 +1142,20 @@ def nummer_aus_text(text):
     return None, None
 
 
+NUMMER_DPD = re.compile(r"\b0\d{13}\b")
+
+
+def alle_nummern(links, text, versand):
+    """Alle Sendungsnummern einer Mail: aus Tracking-Links und, bei Versandmails, aus dem Text."""
+    nummern = {nummer_aus_link(h) for h, k in links if DIENSTLEISTER.search(h) or (versand and KNOPF.search(k))}
+    if versand:
+        nummern |= set(NUMMER_UPS.findall(text)) | {m[0] for m in NUMMER_DHL.finditer(text)}
+        nummern |= {m[1].upper() for m in NUMMER_MIT_WORT.finditer(text) if sum(c.isdigit() for c in m[1]) >= 6}
+        if re.search(r"\bdpd\b", text, re.I):
+            nummern |= set(NUMMER_DPD.findall(text))
+    return {n.upper() for n in nummern if n}
+
+
 def mailteile(msg):
     """(HTML, Text) einer Mail, ohne Anhänge."""
     html, text = [], []
@@ -1169,6 +1193,7 @@ def sendung_aus_mail(msg):
     if versand and not nummer:
         nummer, link_aus_text = nummer_aus_text(text)
         link = link or link_aus_text
+    nummern = alle_nummern(links, text, versand) | ({nummer} if nummer else set())
     if not link and status in (None, "Versendet"):
         return None  # ohne Link zählt nur eine Statusmail (wird dann einer bekannten Sendung zugeordnet)
 
@@ -1179,7 +1204,7 @@ def sendung_aus_mail(msg):
         zeit = datetime.now(ZoneInfo("Europe/Berlin"))
     return {"shop": name.strip(" \"'") or adresse.split("@")[-1] or "Unbekannt", "absender": adresse.lower(),
             "betreff": betreff, "link": link, "nummer": nummer, "datum": zeit.date().isoformat(),
-            "zeit": zeit.strftime("%Y-%m-%d %H:%M"), "status": status,
+            "zeit": zeit.strftime("%Y-%m-%d %H:%M"), "status": status, "nummern": nummern,
             "message_id": str(msg["message-id"] or "").strip() or None}
 
 
@@ -1226,6 +1251,9 @@ def sendung_finden(s):
     """Bekannte Sendung zu einer Mail: gleiche Sendungsnummer oder gleicher Link, bei Statusmails sonst nachfolger_von()."""
     alt = db().execute("SELECT * FROM sendung WHERE (nummer = ? AND nummer IS NOT NULL) OR (link = ? AND link IS NOT NULL)",
                        (s["nummer"], s["link"])).fetchone()
+    for n in sorted(s.get("nummern") or ()):
+        alt = alt or db().execute("SELECT s.* FROM sendung s WHERE s.nummer = ? OR s.id IN "
+                                  "(SELECT sendung_id FROM sendung_nummer WHERE nummer = ?) ORDER BY s.id", (n, n)).fetchone()
     if alt or s["status"] in (None, "Versendet"):
         return alt
     return nachfolger_von(s["absender"], s["betreff"], s["nummer"])
@@ -1263,9 +1291,24 @@ def sendung_speichern(s):
         if not cur.rowcount:
             return False
         sid, neu = cur.lastrowid, True
+    mail_anhaengen(sid, s)
+    return neu
+
+
+def mail_anhaengen(sid, s):
+    """Mail in den Verlauf der Sendung, ihre Nummern merken."""
     db().execute("INSERT OR IGNORE INTO sendung_mail (sendung_id, zeit, status, betreff, message_id) VALUES (?, ?, ?, ?, ?)",
                  (sid, s["zeit"], s["status"], s["betreff"], s["message_id"]))
-    return neu
+    for n in s.get("nummern") or ():
+        db().execute("INSERT OR IGNORE INTO sendung_nummer (sendung_id, nummer) VALUES (?, ?)", (sid, n))
+
+
+def sendung_zu_mail(message_id):
+    """Die Sendung, in der diese Mail schon steckt."""
+    if not message_id:
+        return None
+    return db().execute("SELECT * FROM sendung WHERE message_id = ? OR id IN "
+                        "(SELECT sendung_id FROM sendung_mail WHERE message_id = ?)", (message_id, message_id)).fetchone()
 
 
 def sendungen_zusammenfuehren():
@@ -1276,15 +1319,29 @@ def sendungen_zusammenfuehren():
         if status_aus(b["betreff"]) in (None, "Versendet"):
             continue
         ziel = nachfolger_von(b["absender"], b["betreff"], b["nummer"], vor_id=b["id"])
-        if not ziel:
-            continue
-        db().execute("UPDATE sendung_mail SET sendung_id = ? WHERE sendung_id = ?", (ziel["id"], b["id"]))
-        status_uebernehmen(ziel, b["nummer"], b["status"], b["status_zeit"] or "")
-        if b["angekommen"] and not ziel["angekommen"]:
-            db().execute("UPDATE sendung SET angekommen = ? WHERE id = ?", (b["angekommen"], ziel["id"]))
-        db().execute("DELETE FROM sendung WHERE id = ?", (b["id"],))
+        if ziel:
+            zusammenlegen(b, ziel)
+            anzahl += 1
+    # gleiche Sendungsnummer in zwei Einträgen (z. B. Shop-Mail und Mail vom Paketdienst) -> in den älteren
+    while paar := db().execute(
+            "SELECT a.sendung_id ziel, b.sendung_id weg FROM sendung_nummer a JOIN sendung_nummer b "
+            "ON a.nummer = b.nummer AND a.sendung_id < b.sendung_id LIMIT 1").fetchone():
+        zusammenlegen(db().execute("SELECT * FROM sendung WHERE id = ?", (paar["weg"],)).fetchone(),
+                      db().execute("SELECT * FROM sendung WHERE id = ?", (paar["ziel"],)).fetchone())
         anzahl += 1
     return anzahl
+
+
+def zusammenlegen(b, ziel):
+    """Sendung b in ziel aufgehen lassen (Verlauf, Nummern, Status, Tracking-Link des Paketdienstes)."""
+    db().execute("UPDATE sendung_mail SET sendung_id = ? WHERE sendung_id = ?", (ziel["id"], b["id"]))
+    db().execute("UPDATE OR IGNORE sendung_nummer SET sendung_id = ? WHERE sendung_id = ?", (ziel["id"], b["id"]))
+    status_uebernehmen(ziel, b["nummer"], b["status"], b["status_zeit"] or "")
+    if b["angekommen"] and not ziel["angekommen"]:
+        db().execute("UPDATE sendung SET angekommen = ? WHERE id = ?", (b["angekommen"], ziel["id"]))
+    if DIENSTLEISTER.search(b["link"] or "") and not DIENSTLEISTER.search(ziel["link"] or ""):
+        db().execute("UPDATE sendung SET link = ? WHERE id = ?", (b["link"], ziel["id"]))
+    db().execute("DELETE FROM sendung WHERE id = ?", (b["id"],))
 
 
 def stand_lesen(schluessel):
@@ -1300,7 +1357,7 @@ def stand_setzen(schluessel, wert):
 MONATE_EN = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 
-def mails_abrufen():
+def mails_abrufen(zeitlimit=None):
     """Liest neue Mails im Posteingang (nur lesen, nichts wird als gelesen markiert) und speichert Sendungen.
     Gibt die Zahl neuer Sendungen zurück; Fehler landen in stand.mail_fehler."""
     if not MAIL_USER or not MAIL_PASSWORT:
@@ -1316,10 +1373,33 @@ def mails_abrufen():
             letzte = int(stand_lesen("mail_uid") or 0) if stand_lesen("mail_uidvalidity") == gueltig else 0
             if letzte:
                 _, daten = imap.uid("SEARCH", None, f"UID {letzte + 1}:*")
-            else:  # erster Abruf: alles ab MAIL_AB
+            else:  # erster Abruf: alles ab MAIL_AB (dann ist nichts nachzuholen)
+                stand_setzen("nummern_nachgeholt", "1")
                 d = MAIL_AB
                 _, daten = imap.uid("SEARCH", None, f"SINCE {d.day:02d}-{MONATE_EN[d.month - 1]}-{d.year}")
             uids = sorted(int(u) for u in (daten[0] or b"").split() if int(u) > letzte)
+            if letzte and stand_lesen("nummern_nachgeholt") != "1":
+                d = MAIL_AB
+                _, alt = imap.uid("SEARCH", None, f"SINCE {d.day:02d}-{MONATE_EN[d.month - 1]}-{d.year}")
+                ab = int(stand_lesen("nachhol_uid") or 0)
+                start, fertig = time.monotonic(), True
+                for uid in sorted(int(u) for u in (alt[0] or b"").split() if ab < int(u) <= letzte):
+                    if zeitlimit and time.monotonic() - start > zeitlimit:
+                        fertig = False  # Rest beim nächsten Abruf
+                        break
+                    _, teile = imap.uid("FETCH", str(uid), "(BODY.PEEK[])")
+                    roh = next((t[1] for t in teile if isinstance(t, tuple)), None)
+                    try:
+                        s = roh and sendung_aus_mail(email.message_from_bytes(roh, policy=email.policy.default))
+                        if s and (vorhanden := sendung_zu_mail(s["message_id"])):
+                            status_uebernehmen(vorhanden, s["nummer"], s["status"], s["zeit"])
+                            mail_anhaengen(vorhanden["id"], s)
+                    except Exception as fehler:
+                        print(f"Mail {uid} übersprungen: {fehler}")
+                    stand_setzen("nachhol_uid", str(uid))
+                    db().commit()
+                stand_setzen("nummern_nachgeholt", "1" if fertig else "")
+                db().commit()
             for uid in uids:
                 _, teile = imap.uid("FETCH", str(uid), "(BODY.PEEK[])")
                 roh = next((t[1] for t in teile if isinstance(t, tuple)), None)
@@ -1367,10 +1447,11 @@ def sendungen():
 @app.route("/sendungen/abrufen", methods=["POST"])
 def sendungen_abrufen():
     try:
-        neu = mails_abrufen()
+        neu = mails_abrufen(zeitlimit=40)
         zusammen = int(stand_lesen("mail_zusammengefuehrt") or 0)
         meldung = f"Abgerufen: {neu} neue Sendung{'en' if neu != 1 else ''}" + \
-            (f", {zusammen} doppelte zusammengeführt." if zusammen else ".")
+            (f", {zusammen} doppelte zusammengeführt." if zusammen else ".") + \
+            (" Ältere Mails werden noch nachgelesen – gleich nochmal tippen." if stand_lesen("nummern_nachgeholt") != "1" else "")
     except Exception as fehler:
         meldung = f"Abruf fehlgeschlagen: {fehler}"
     return redirect(url_for("sendungen", meldung=meldung))
