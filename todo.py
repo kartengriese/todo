@@ -1918,23 +1918,31 @@ def zurueck_zu(standard):
 
 @app.route("/events")
 def events():
-    f = {"zeit": request.args.get("zeit", "4w"), "kat": request.args.get("kat", ""),
+    f = {"zeit": request.args.get("zeit", "4w"), "kat": [k for k in quellen.KATEGORIEN if k in request.args.getlist("kat")],
          "fahrzeit": request.args.get("fahrzeit", 0, type=int)}
     f["zeit"] = f["zeit"] if f["zeit"] in EVENT_ZEITRAUM else "4w"
-    f["kat"] = f["kat"] if f["kat"] in quellen.KATEGORIEN else ""
+
+    def filter_url(**neu):
+        """Adresse mit einem geänderten Filter; die anderen bleiben, wie sie sind."""
+        g = {**f, **neu}
+        return url_for("events", zeit=g["zeit"], fahrzeit=g["fahrzeit"] or None, kat=g["kat"] or None)
+
     von, bis = heute(), None
     if f["zeit"] == "we":
         freitag, bis = wochenende()
         von = max(von, freitag)
     elif f["zeit"] == "4w":
         bis = von + timedelta(days=28)
-    alle = events_liste(von, bis, f["kat"], f["fahrzeit"])
+    alle = events_liste(von, bis, "", f["fahrzeit"])
+    je_art = {k: sum(e["kategorie"] == k for e in alle) for k in quellen.KATEGORIEN}
+    if f["kat"]:
+        alle = [e for e in alle if e["kategorie"] in f["kat"]]
     tage = {}
     for e in alle:
         if not dauerlaeufer(e):
             tage.setdefault(max(e["datum"], von.isoformat()), []).append(e)
     status = events_status()
-    return render_template("events.html", f=f, zeitraeume=EVENT_ZEITRAUM, tage=sorted(tage.items()),
+    return render_template("events.html", f=f, zeitraeume=EVENT_ZEITRAUM, filter_url=filter_url, je_art=je_art, tage=sorted(tage.items()),
                            lange=[e for e in alle if dauerlaeufer(e)], anzahl=len(alle),
                            gemerkt=[e for e in events_liste(heute()) if e["gemerkt"]],
                            status=status, fehler=[n for n, s in status.items() if s.get("fehler")],
@@ -2141,6 +2149,10 @@ h2{margin:0 0 .3rem;font-size:1.15rem}
 p{margin:.3rem 0}
 .chips{display:flex;flex-wrap:wrap;gap:.3rem;margin:.45rem 0 .2rem}
 .chip{font-size:.8rem;padding:.12rem .5rem;border-radius:999px;background:#eef0ec;color:var(--text);white-space:nowrap}
+.filter{margin-top:.6rem}
+.filter .chips{margin:.2rem 0 0;gap:.4rem}
+.filter .chip{font-size:.9rem;padding:.35rem .75rem;text-decoration:none}
+.filter .chip.an{background:var(--akzent);color:#fff}
 .chip.gut{background:#e1efe6;color:#2d5a41}
 .chip.schlecht{background:#f6e3da;color:#8a3d1d}
 .chip.offen{background:#f1f1ee;color:var(--grau)}
@@ -2740,22 +2752,15 @@ document.getElementById("datum").addEventListener("change", e => {
 <div class="karte">
   <div class="kopf"><h2>Events</h2>
     <form method="post" action="{{ url_for('events_abrufen') }}" style="margin:0"><button class="mini zweit" {{ 'disabled' if laeuft }}>{{ 'Wird abgerufen …' if laeuft else 'Aktualisieren' }}</button></form></div>
-  <form method="get">
-  <div class="zeile" style="margin-top:.5rem">
-    <select name="zeit" aria-label="Zeitraum" onchange="this.form.submit()">
-      {% for k, t in zeitraeume.items() %}<option value="{{ k }}" {{ 'selected' if f.zeit == k }}>{{ t }}</option>{% endfor %}
-    </select>
-    <select name="fahrzeit" aria-label="Fahrzeit" onchange="this.form.submit()">
-      <option value="">bis 1 Std. Fahrt</option>
-      {% for m in (15, 30, 45) %}<option value="{{ m }}" {{ 'selected' if f.fahrzeit == m }}>bis {{ m }} Min.</option>{% endfor %}
-    </select>
-  </div>
-  <select name="kat" aria-label="Art" onchange="this.form.submit()" style="margin-top:.5rem">
-    <option value="">alle Arten</option>
-    {% for k, t in event_kategorien.items() %}<option value="{{ k }}" {{ 'selected' if f.kat == k }}>{{ t }}</option>{% endfor %}
-  </select>
-  <noscript><button>Filtern</button></noscript>
-  </form>
+  {% macro wahl(text, ziel, an) %}<a class="chip {{ 'an' if an }}" href="{{ ziel }}" {{ 'aria-current=true' if an }}>{{ text }}</a>{% endmacro %}
+  <div class="filter"><span class="klein">Wann</span><div class="chips">
+    {% for k, t in zeitraeume.items() %}{{ wahl(t, filter_url(zeit=k), f.zeit == k) }}{% endfor %}</div></div>
+  <div class="filter"><span class="klein">Entfernung</span><div class="chips">
+    {% for m in (15, 30, 45, 0) %}{{ wahl('bis ' ~ (m or 60) ~ ' Min.', filter_url(fahrzeit=m), f.fahrzeit == m) }}{% endfor %}</div></div>
+  <div class="filter"><span class="klein">Art (mehrere möglich)</span><div class="chips">
+    {{ wahl('alle', filter_url(kat=[]), not f.kat) }}
+    {% for k, t in event_kategorien.items() %}{% set an = k in f.kat %}{{ wahl(t ~ ' ' ~ je_art[k], filter_url(kat=(f.kat|reject('equalto', k)|list) if an else f.kat + [k]), an) }}{% endfor %}</div></div>
+  <p class="klein" style="margin:.5rem 0 0">{{ anzahl }} {{ 'Termin' if anzahl == 1 else 'Termine' }}</p>
   {% if laeuft %}<p class="klein" style="margin-top:.5rem">Der erste Abruf dauert etwa 15 Minuten, danach geht es schneller. Seite später neu laden.</p>{% endif %}
   {% if fehler %}<p class="dringend">Zuletzt nicht lesbar: {{ fehler|join(', ') }} – die bisherigen Termine bleiben stehen.</p>{% endif %}
 </div>
