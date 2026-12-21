@@ -161,10 +161,10 @@ def ort_im_titel(titel):
 _NIE = re.compile(r"wochenmarkt|abgesagt|verlegt:|vorverkauf|tribute|jugendtreff|gamingclub|ü ?30|ue30|ü ?50|disco\b|"
                   r"gottesdienst|gedenk|krimidinner|mordsdinner|braukurs|tauschregal|jobbörse|berufsmesse|ausbildungsmesse|blutspende|"
                   r"lebensmittelmarkt|weihnachtspause|trennung|senior|freizeit\b|yoga|kinderbetreuung|kinderkirche|christmette|"
-                  r"sitzung|kappenabend|feuerwerks?(verkauf| der )|open[- ]?air[- ]?kino|filmfest|(sammel|sammeln|sammlung).{0,40}(baum|bäume)|"
+                  r"sitzung|kappenabend|orgel|feuerwerks?(verkauf| der )|open[- ]?air[- ]?kino|filmfest|(sammel|sammeln|(?<!ver)sammlung).{0,40}(baum|bäume)|"
                   r"(baum|bäume).{0,3}\s?(sammel|sammlung|abhol)|jugendfeuerwehr|brunch|dinner|menü|selbsthilfe|"
                   r"(h-moll|kfd|heilige|hl\.|latein\w*|krönungs|abend)[- ]?messe|kommunion|kreuzweg|segnung|segen\b|hochamt|kurs\b|"
-                  r"mitgliederversammlung|babymassage|krabbelgruppe|spielkreis", re.I)
+                  r"versammlung|babymassage|krabbelgruppe|spielkreis", re.I)
 _KULTUR = re.compile(r"konzert|kabarett|comedy|lesung|vortrag|weinprobe|verkostung|tasting|vernissage|führung|"
                      r"rundgang|spaziergang|stadtrundfahrt|ausstellung|sinfonie|orchester|oratorium|big[- ]band|party\b|"
                      r"stammtisch|workshop|seminar|walk\b|turnier|fußballcamp|gesundheitstag", re.I)
@@ -180,12 +180,12 @@ _GAMING = re.compile(r"wrestling|retro[- ]?(börse|game|gaming|con|messe|compute
 _STREET = re.compile(r"street[- ]?food|food[- ]?truck|foodfestival|grill(fest|meister|event|festival|tag)|\bbbq|barbecue|burger ?fest|"
                      r"genussmeile", re.I)
 _LICHT = re.compile(r"winterlicht|lichter(weg|fest|zauber|nacht|glanz|park|meer|welt|fahrt)|lichtkunst|illumina|luminale|christmas garden|"
-                    r"in flammen|leuchtet|lampionfest|feuerwerk(?!skörper)", re.I)
+                    r"in flammen|leuchtet|lampionfest|(?<!orgel)feuerwerk(?!skörper)", re.I)
 _FAHRZEUG = re.compile(r"oldtimer|youngtimer|tra[kc]tor|schlepper|bulldog|us[- ]?cars?\b|autotreffen|käfertreffen|bulli|tuning|motorradtreffen|"
                        r"dampf(lok|zug|züge|bahn|tage|sonder)|museumsbahn|eisenbahn|fahrtag|blaulicht|truck(er)?[- ]?(treff|fest)|"
                        r"veterama|teilemarkt|flugtag|flugplatzfest", re.I)
-_TIERE = re.compile(r"hoftag|bauernhof|offene\w* (hof|stall)|(schaf|alm|vieh|ziegen)\w*(abtrieb|schur|fest|tag|markt)|pferde(markt|tag|fest)|"
-                    r"tier(tag|fest|park|garten)|tag der tiere|streichelzoo|kleintier|geflügel|wildpark|\bzoo\b|vivarium|lämmer", re.I)
+_TIERE = re.compile(r"hoftag|bauernhof|offene\w* (hof|stall)|\b(schaf|alm|vieh|ziegen)\w*(abtrieb|schur|fest|tag|markt)|pferde(markt|tag|fest)|"
+                    r"tier(tag|fest|park|garten)|tag der tiere|streichelzoo|kleintier|geflügel|wildpark|\bim zoo\b|zoofest|vivarium|lämmertag", re.I)
 _KINDER = re.compile(r"\bkind(er|s|ern)?\b|kinder\w+|famili|puppen|kasper|märchen|mitmach|bastel|laternenumzug|weihnachtsmann|"
                      r"nikolaus|osterhase|ostereier|tabaluga|pumuckl|bilderbuch|\d\+ monate", re.I)
 _FEST = re.compile(r"markt\b|märkte?\b|\w*fest\b|\w*feste\b|festival|kerb\b|kerwe|kirmes|kirchweih|jahrmarkt|umzug|"
@@ -207,7 +207,7 @@ def einordnen(titel, ort="", art="", standard=""):
     art = was die Quelle selbst dazu sagt, standard = Kategorie, wenn kein Stichwort passt."""
     if _NIE.search(titel):
         return ""
-    if _GAMING.search(titel) and not re.search(r"modellbahn|spielzeug", titel, re.I):
+    if _GAMING.search(titel) and not re.search(r"modellbahn|spielzeug|workshop|werkstatt|club\b", titel, re.I):
         return "gaming" if (alter(titel) or 0) <= MAX_ALTER else ""
     if _BOERSE.search(titel):
         return "boerse"
@@ -546,6 +546,7 @@ def _nur_naechste(termine, anzahl):
 
 def streetfood(holen, heute):
     """street-food-market.de: Veranstalter vieler Streetfood-Feste in der Region (WordPress-Kalender)."""
+    from staedte import STAEDTE
     d = json.loads(holen(f"https://street-food-market.de/wp-json/tribe/events/v1/events?per_page=50&start_date={heute}"))
     liste = []
     for e in d.get("events", []):
@@ -554,9 +555,14 @@ def streetfood(holen, heute):
         adresse = ", ".join(dict.fromkeys(x for x in (platz.get("venue"), platz.get("city")) if x))
         ort = ort_im_titel(titel) or ort_im_titel(adresse)
         if ort:
-            liste.append(termin(titel, tag_aus_iso(e.get("start_date")), tag_aus_iso(e.get("end_date")), "", ort.title(), "",
+            ort = next((n for n in STAEDTE if norm(n) == ort), ort)  # mit Umlaut schreiben
+            liste.append(termin(titel, tag_aus_iso(e.get("start_date")), tag_aus_iso(e.get("end_date")), "", ort if ort[0].isupper() else ort.title(), "",
                                 adresse, e.get("url") or "", text_aus(suppe(e.get("excerpt") or "")), standard="street"))
     return liste
+
+
+GROSSE = {"frankfurt", "mainz", "wiesbaden", "darmstadt", "mannheim", "ludwigshafen", "heidelberg", "offenbach", "hanau", "worms", "speyer",
+          "ruesselsheim", "kaiserslautern", "bensheim", "weinheim", "viernheim", "aschaffenburg"}
 
 
 def wrestling(holen, heute):
@@ -566,7 +572,7 @@ def wrestling(holen, heute):
     for z in suppe(holen(seite)).select("tr.post-top"):
         a = z.find_all("a")
         m = re.match(r"(\d\d)\.(?:-(\d\d)\.)?(\d\d)\.(\d{4}) (.+)", text_aus(a[0])) if len(a) > 1 else None
-        if m and m[5] != "Oberhausen":  # im Ruhrgebiet; gleichnamiger Ort liegt im Umkreis
+        if m and norm(m[5]) in GROSSE:  # Oberhausen und Münster gibt es hier auch, nur viel kleiner
             von = date(int(m[4]), int(m[3]), int(m[1]))
             liste.append(termin(f"Wrestling: {text_aus(a[1])}", von, von.replace(day=int(m[2])) if m[2] else None, "", m[5], "", "",
                                 urljoin(seite, a[0].get("href") or "")))
@@ -613,8 +619,8 @@ def autotreffen(holen, heute):
                 uhr = re.search(r"\d\d:\d\d–\d\d:\d\d", wann)
                 teile = [t.strip() for t in text_aus(p[1]).split("·")]
                 ort = next((t for t in reversed(teile) if fahrzeit("", t) is not None), "")
-                titel = re.sub(r"\s*\d\d\.\d\d\.\d{4}", "", text_aus(k.find("h3")))
-                if ort and "motorsport" not in text_aus(k.select_one(".event-type")).casefold():
+                titel = re.sub(r"[\s–-]*\d\d\.\d\d\.\d{4}|[\s–-]+$", "", text_aus(k.find("h3")))
+                if ort and "(Wied)" not in ort and ort != "Schönau" and "motorsport" not in text_aus(k.select_one(".event-type")).casefold():
                     liste.append(termin(titel, daten[0], daten[-1], f"{uhr[0]} Uhr" if uhr else "", ort, "",
                                         ", ".join(t for t in teile if t != ort), k.a.get("href") if k.a else "", standard="fahrzeug"))
             if not s.select(f'a[href*="seite={nr + 1}"]'):
@@ -642,6 +648,9 @@ def marktkalender(holen, heute):
             ort = e.get("location") if isinstance(e.get("location"), dict) else {}
             a = ort.get("address") if isinstance(ort.get("address"), dict) else {}
             von = tag_aus_iso(e.get("startDate"))
+            jahre = {int(j) for j in re.findall(r"\b20\d\d\b", str(e.get("name")))}
+            if jahre and von and von.year not in jahre:  # Eintrag vom Vorjahr einfach weitergeschoben
+                continue
             if e.get("@type") == "Event" and von and "Cancel" not in str(e.get("eventStatus")) and a.get("addressCountry", "DE") == "DE":
                 klar = lambda t: sauber(html.unescape(html.unescape(str(t or ""))))
                 k = klar(e.get("name")), klar(a.get("addressLocality")), a.get("postalCode") or "", klar(a.get("streetAddress")), standard

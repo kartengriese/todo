@@ -7,6 +7,7 @@ Fast jede Stadt hat ein anderes System. Deshalb gibt es keinen Code je Stadt, so
 Findet er den Kalender einer Stadt nicht, hier die genaue Adresse eintragen: Name=domain.de/pfad/zum/kalender
 (mehrere mit | trennen, {tag} = heutiges Datum).
 """
+import html
 import json
 import re
 from datetime import date, datetime, timedelta
@@ -192,7 +193,7 @@ def brauchbar(titel):
     """Echter Titel – keine Kategorie ('Märkte und Messen') und kein Satz aus der Beschreibung."""
     if len(titel) < 4 or len(titel) > 110 or WEITER.match(titel) or re.search(r"(\.\.\.|…)$|@", titel):
         return False
-    if re.match(r"(für (kinder|familien)|immer |jeden |bei der |an diesem|am \w+ (die|der)|gemeinsame |ein bunter|schauplatz)", titel, re.I):
+    if re.match(r"(für (kinder|familien)|immer |jeden |bei der |an diesem|am \w+ (die|der)|gemeinsame |ein bunter|atemberaubend|schauplatz)", titel, re.I):
         return False
     if re.search(r"melden!?$|\bsind eingeladen|freuen wir|findet .* statt|dieser kategorie|alle veranstaltungen", titel, re.I):
         return False
@@ -381,6 +382,16 @@ def aus_json(text, seite):
         yield ev.text_aus(ev.suppe(e.get("titel") or "")), von, bis, "", ort, zurueck
 
 
+def aus_artikel(text, seite, heute):
+    """Wiesbaden: Überschrift und Text der Artikel stecken als JSON in einer Angabe, das Datum steht im Text."""
+    zeichen = r'"((?:[^"\\]|\\.)*)"'
+    for m in re.finditer(rf'"ArticleTeaser","headline":{zeichen},"text":{zeichen}.*?"link":\{{"url":{zeichen}', html.unescape(text)):
+        titel, inhalt, link = (json.loads(f'"{x}"') for x in m.groups())
+        von, bis = zeitraum_lesen(inhalt, heute)
+        if von and (bis or von) >= heute and brauchbar(titel):
+            yield titel, von, bis, "", "", urljoin(seite, link)
+
+
 def titel_von(k):
     """Reiner Titel eines Links oder einer Überschrift, ohne mitgeschriebenes Datum und Uhrzeit."""
     innen = k.find(["h1", "h2", "h3", "h4", "h5", "strong"]) if k.name == "a" else None
@@ -488,16 +499,16 @@ def stadt_lesen(name, adresse, heute, bekannt=None):
     start = "https://" + ("" if adresse.startswith("www.") or adresse.split("/")[0].count(".") > 1 else "www.") + adresse
     angaben = {"seite": "", "weg": "", "eintraege": 0}
     try:
-        html, kandidaten = kalender_finden(holen, name, start)
+        seitentext, kandidaten = kalender_finden(holen, name, start)
     except OSError:
         start = "https://" + adresse
         try:
-            html, kandidaten = kalender_finden(holen, name, start)
+            seitentext, kandidaten = kalender_finden(holen, name, start)
         except OSError as f:
             if name not in FESTE:
                 raise
-            html, kandidaten, angaben["fehler"] = "", [], str(f)[:120]
-    if html and urlsplit(start).path.strip("/"):
+            seitentext, kandidaten, angaben["fehler"] = "", [], str(f)[:120]
+    if seitentext and urlsplit(start).path.strip("/"):
         kandidaten = [start] + ["https://www." + w for w in weitere]
     elif bekannt:
         kandidaten = [bekannt] + [k for k in kandidaten if k != bekannt][:1]
@@ -512,28 +523,30 @@ def stadt_lesen(name, adresse, heute, bekannt=None):
             roh.extend(liste)
             angaben.update(seite=seite, weg=weg)
 
-    if ":res/modules" in html:
+    if ":res/modules" in seitentext:
         versuch("ionas", lambda: list(aus_ionas(holen, start, name, heute)), start)
-    if not roh and "wp-content" in html and "tribe" in html:
+    if not roh and "wp-content" in seitentext and "tribe" in seitentext:
         versuch("WordPress", lambda: list(aus_tribe(holen, start, name, heute)), start)
     fehler = angaben.get("fehler", "")
     for seite in kandidaten if not roh else []:
         try:
-            html = holen(seite)
+            seitentext = holen(seite)
         except OSError as f:
             fehler = str(f)[:120]
             continue
-        if html.lstrip().startswith("[{"):
-            versuch("Schnittstelle", lambda: list(aus_json(html, seite)), seite)
+        if seitentext.lstrip().startswith("[{"):
+            versuch("Schnittstelle", lambda: list(aus_json(seitentext, seite)), seite)
             break
-        s = ev.suppe(html)
+        s = ev.suppe(seitentext)
         angaben["seite"] = angaben["seite"] or seite
-        if ":res/modules" in html:
+        if ":res/modules" in seitentext:
             versuch("ionas", lambda: list(aus_ionas(holen, seite, name, heute)), seite)
-        if not roh and "tribe-events" in html:
+        if not roh and "tribe-events" in seitentext:
             versuch("WordPress", lambda: list(aus_tribe(holen, seite, name, heute)), seite)
-        if "<c7-calendar" in html:
-            versuch("cross-7", lambda: list(aus_cross7(holen, html, seite, heute)), seite)
+        if "<c7-calendar" in seitentext:
+            versuch("cross-7", lambda: list(aus_cross7(holen, seitentext, seite, heute)), seite)
+        if "ArticleTeaser" in seitentext:
+            versuch("Artikel", lambda: list(aus_artikel(seitentext, seite, heute)), seite)
         versuch("schema.org", lambda: list(aus_schema(s, seite)), seite)
         if not roh:
             dateien = {urljoin(seite, a["href"].replace("webcal://", "https://")) for a in s.find_all("a", href=True)
