@@ -1772,7 +1772,7 @@ class Seitenspeicher:
         tag_ = heute() - timedelta(days=random.randrange(SEITE_GUELTIG) if neu else 0)
         db().execute("INSERT OR REPLACE INTO event_seite (url, geholt, daten) VALUES (?, ?, ?)",
                      (url, tag_.isoformat(), json.dumps(daten, ensure_ascii=False)))
-        stand_setzen("events_laeuft", str(time.time()))  # Lebenszeichen
+        lebenszeichen()
         db().commit()
 
 
@@ -1781,8 +1781,21 @@ def events_status():
 
 
 def events_laeuft():
-    seit = float(stand_lesen("events_laeuft") or 0)
-    return bool(seit) and time.time() - seit < SPERRE
+    """Läuft gerade ein Abruf? Gemerkt sind letztes Lebenszeichen und Prozessnummer."""
+    seit, _, pid = (stand_lesen("events_laeuft") or "0").partition(" ")
+    if not float(seit) or time.time() - float(seit) >= SPERRE:
+        return False
+    try:
+        os.kill(int(pid or 0), 0)  # Signal 0 fragt nur, ob es den Prozess noch gibt (z. B. nach einem Update nicht mehr)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def lebenszeichen():
+    stand_setzen("events_laeuft", f"{time.time()} {os.getpid()}")
 
 
 def events_speichern(name, liste):
@@ -1813,12 +1826,12 @@ def events_holen():
     if events_laeuft():
         print("Ein Abruf läuft schon.")
         return
-    stand_setzen("events_laeuft", str(time.time()))
+    lebenszeichen()
     db().commit()
     try:
         holen = quellen.Holer(Seitenspeicher())
         for name in quellen.QUELLEN:
-            stand_setzen("events_laeuft", str(time.time()))
+            lebenszeichen()
             db().commit()
             eintrag = {"wann": datetime.now(ZoneInfo("Europe/Berlin")).strftime("%Y-%m-%d %H:%M")}
             try:

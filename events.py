@@ -152,19 +152,19 @@ _NIE = re.compile(r"wochenmarkt|abgesagt|verlegt:|vorverkauf|tribute|jugendtreff
                   r"gottesdienst|gedenk|krimidinner|braukurs", re.I)
 _KULTUR = re.compile(r"konzert|kabarett|comedy|lesung|vortrag|weinprobe|verkostung|tasting|vernissage|führung|"
                      r"rundgang|spaziergang|stadtrundfahrt|ausstellung|sinfonie|orchester|oratorium|big[- ]band|party\b|"
-                     r"stammtisch|workshop|seminar|walk\b", re.I)
+                     r"stammtisch|workshop|seminar|walk\b|turnier|fußballcamp|gesundheitstag", re.I)
 _BOERSE = re.compile(r"(?<!bier)(?<!wein)börse|\bmesse\b|modellbahn|modellauto|spielzeugmarkt|schallplatten|sammlermarkt|"
                      r"tauschtag|card ?show|sammelkarten|pok[eé]mon|\btcg\b|comic|convention", re.I)
 _FLOH = re.compile(r"floh|trödel|antikmarkt|antik-|\bbasar|kindersachen|hofflohm", re.I)
 _BURG = re.compile(r"mittelalter|ritter|burg- und|burgfest|burgweihnacht|burgmarkt|schlossfest|schlossweihnacht|schlossmarkt|"
                    r"historisch\w* (markt|fest|spektakel|weihnachtsmarkt)|spectaculum|spektakulum|gaukler|wikinger", re.I)
 _BURG_ORT = re.compile(r"\b(Burg|Burgruine|Burghof|Schloss|Schloß|Schlosshof|Schlosspark|Veste|Festung)\b(?!-)")
-_KINDER = re.compile(r"\bkind(er|s|ern)?\b|kinder\w+|famili|puppen|kasper|märchen|mitmach|bastel|laternenumzug|weihnachtsmann|"
+_KINDER = re.compile(r"\bkind(er|s|ern)?\b|kinder\w+|famili|puppen|kasper|märchen|mitmach|bastel|fahrtag|laternenumzug|weihnachtsmann|"
                      r"nikolaus|osterhase|ostereier|tabaluga|pumuckl|bilderbuch|\d\+ monate", re.I)
 _FEST = re.compile(r"markt\b|märkte?\b|\w*fest\b|\w*feste\b|festival|kerb\b|kerwe|kirmes|kirchweih|jahrmarkt|umzug|"
                    r"fastnacht|fasching|fassenacht|rosenmontag|weihnacht|advent|winzer|hoftag|tag der offenen|"
                    r"lichter|in flammen|eisbahn|winterwäld|glühwein|heinerfest|volksfest|feuerwerk|kartoffel|thementag|"
-                   r"hexen|johannisnacht|oldtimer|bierbörse|weinbörse", re.I)
+                   r"feschd|hexen|johannisnacht|oldtimer|bierbörse|weinbörse", re.I)
 
 
 def alter(titel):
@@ -251,6 +251,23 @@ def zusammenfassen(tage):
 
 
 # ---------------------------------------------------------------- Quellen
+
+def gernsheim(holen, heute):
+    """gernsheim.de: der Stadtkalender als JSON (das Ende ist bei ganztägigen Terminen der Tag danach)."""
+    basis = "https://www.gernsheim.de"
+    ende = date(heute.year + 1, 12, 31)
+    liste = []
+    for e in json.loads(holen(f"{basis}/kalender/events.json?weekends=false&tagMode=ALL&start={heute}&end={ende}")):
+        von, bis = tag_aus_iso(e.get("start")), tag_aus_iso(e.get("end"))
+        if e.get("allDay") and bis:
+            bis -= timedelta(days=1)
+        zeit = "" if e.get("allDay") else zeit_text(uhr_aus_iso(e.get("start")), uhr_aus_iso(e.get("end")))
+        link = sauber(e.get("website"))
+        liste.append(termin(e.get("title"), von, bis, zeit, "Gernsheim", "64579", (e.get("location") or {}).get("name") or "",
+                            link if link.startswith("http") else f"{basis}/sport-kultur-freizeit/veranstaltungen/veranstaltungskalender/",
+                            "", (e.get("category") or {}).get("name") or ""))
+    return liste
+
 
 def kartenmesse(holen, heute):
     """kartenmesse.de: Sammelkarten-Messen und -Börsen, je Jahr eine Seite mit allen Terminen als schema.org-Liste."""
@@ -485,6 +502,7 @@ def hessenschau(holen, heute):
 
 # Name -> (Funktion, 'darf auch mal leer sein'). Liefert eine andere Quelle nichts, hat sich die Seite wohl geändert.
 QUELLEN = {
+    "Gernsheim": (gernsheim, False),
     "hessenschau": (hessenschau, True),
     "Bergstraße-Odenwald": (bergstrasse, False),
     "Rhein-Neckar": (rhein_neckar, False),
