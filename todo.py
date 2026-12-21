@@ -1203,10 +1203,11 @@ def nachfolger_von(absender, betreff, nummer, vor_id=None):
     """Sendung, zu der eine Statusmail (kommt heute, zugestellt …) ohne passende Nummer gehört:
     1. die einzige Sendung vom selben Absender mit derselben Bestellnummer bzw. demselben Artikel im Betreff,
     2. sonst die einzige offene Sendung vom selben Absender."""
-    if not absender:
+    if "@" not in (absender or ""):
         return None
+    # gleiche Domain reicht: Amazon schickt z. B. „Versendet“ und „In Zustellung“ von verschiedenen Adressen
     seit = (heute() - timedelta(days=60)).isoformat()
-    sql, werte = "SELECT * FROM sendung WHERE absender = ? AND datum >= ?", [absender, seit]
+    sql, werte = "SELECT * FROM sendung WHERE absender LIKE ? AND datum >= ?", ["%@" + absender.split("@")[-1], seit]
     if vor_id:
         sql, werte = sql + " AND id < ?", werte + [vor_id]
     alle = db().execute(sql, werte).fetchall()
@@ -1269,7 +1270,8 @@ def sendung_speichern(s):
 
 def sendungen_zusammenfuehren():
     """Einträge, die aus einer Statusmail entstanden sind (z. B. 'In Zustellung: …'), in die passende ältere
-    Sendung verschieben – räumt auch Doppelte auf, die vor dieser Zuordnung entstanden sind."""
+    Sendung verschieben – räumt auch Doppelte auf, die vor dieser Zuordnung entstanden sind. Gibt die Anzahl zurück."""
+    anzahl = 0
     for b in db().execute("SELECT * FROM sendung WHERE message_id IS NOT NULL ORDER BY id DESC").fetchall():
         if status_aus(b["betreff"]) in (None, "Versendet"):
             continue
@@ -1281,6 +1283,8 @@ def sendungen_zusammenfuehren():
         if b["angekommen"] and not ziel["angekommen"]:
             db().execute("UPDATE sendung SET angekommen = ? WHERE id = ?", (b["angekommen"], ziel["id"]))
         db().execute("DELETE FROM sendung WHERE id = ?", (b["id"],))
+        anzahl += 1
+    return anzahl
 
 
 def stand_lesen(schluessel):
@@ -1328,7 +1332,7 @@ def mails_abrufen():
                 stand_setzen("mail_uid", str(uid))
                 db().commit()
             stand_setzen("mail_uidvalidity", gueltig)
-        sendungen_zusammenfuehren()
+        stand_setzen("mail_zusammengefuehrt", str(sendungen_zusammenfuehren()))
         stand_setzen("mail_fehler", "")
     except (imaplib.IMAP4.error, OSError) as fehler:
         stand_setzen("mail_fehler", str(fehler) or fehler.__class__.__name__)
@@ -1364,7 +1368,9 @@ def sendungen():
 def sendungen_abrufen():
     try:
         neu = mails_abrufen()
-        meldung = f"{neu} neue Sendung{'en' if neu != 1 else ''}."
+        zusammen = int(stand_lesen("mail_zusammengefuehrt") or 0)
+        meldung = f"Abgerufen: {neu} neue Sendung{'en' if neu != 1 else ''}" + \
+            (f", {zusammen} doppelte zusammengeführt." if zusammen else ".")
     except Exception as fehler:
         meldung = f"Abruf fehlgeschlagen: {fehler}"
     return redirect(url_for("sendungen", meldung=meldung))
@@ -1986,9 +1992,10 @@ document.getElementById("datum").addEventListener("change", e => {
 {% block inhalt %}
 <div class="karte">
   <div class="kopf"><h2>Unterwegs</h2>
-    {% if eingerichtet %}<form method="post" action="{{ url_for('sendungen_abrufen') }}" style="margin:0">
+    {% if eingerichtet %}<form method="post" action="{{ url_for('sendungen_abrufen') }}" style="margin:0"
+      onsubmit="const b=this.querySelector('button');b.disabled=true;b.textContent='Wird abgerufen …'">
       <button class="zweit" style="margin:0;width:auto;padding:.3rem .8rem;font-size:.9rem">Mails abrufen</button></form>{% endif %}</div>
-  {% if meldung %}<p class="meta">{{ meldung }}</p>{% endif %}
+  {% if meldung %}<p class="hinweis" style="border:1px solid var(--akzent);border-radius:8px;padding:.5rem .7rem">{{ meldung }}</p>{% endif %}
   {% if not eingerichtet %}<p class="dringend">Mailabruf noch nicht eingerichtet – auf dem Server <code>bash /opt/todo/deploy/install.sh --mail</code> ausführen.</p>
   {% elif fehler %}<p class="dringend">Letzter Abruf fehlgeschlagen: {{ fehler }}</p>{% endif %}
   {% if offen %}
