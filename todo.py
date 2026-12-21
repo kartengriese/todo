@@ -7,7 +7,7 @@ Erinnerungen:  python todo.py erinnern    (täglich per Timer; schickt Vorfriste
 Testnachricht: python todo.py testpush
 Sendungen:     python todo.py mails      (per Timer stündlich; holt Tracking-Links aus neuen Mails)
 Ausflüge:      Startliste in ausfluege_start.json (neue Einträge kommen beim Start dazu)
-Events:        python todo.py events     (Termine aus dem Umkreis holen; läuft täglich mit den Erinnerungen, siehe events.py)
+Events:        python todo.py events     (Termine aus dem Umkreis holen; läuft donnerstags mit den Erinnerungen, siehe events.py)
 Pi-Projekte:   Startliste in pi_projekte_start.json (wird einmal eingelesen)
 
 Umgebungsvariablen:
@@ -1822,6 +1822,12 @@ def events_speichern(name, liste):
     return neu
 
 
+def events_faellig():
+    """Einmal pro Woche, donnerstags vor der Wochenübersicht; fiel der Donnerstag aus, am nächsten Tag."""
+    donnerstag = heute() - timedelta(days=(heute().weekday() - 3) % 7)
+    return (stand_lesen("events_abruf") or "") < donnerstag.isoformat()
+
+
 def events_holen():
     """Alle Quellen nacheinander; fällt eine aus, bleiben ihre bisherigen Termine stehen."""
     if events_laeuft():
@@ -1845,6 +1851,7 @@ def events_holen():
             stand_setzen("events_status", json.dumps({**events_status(), name: eintrag}, ensure_ascii=False))
             db().commit()
         staedte_holen()
+        stand_setzen("events_abruf", heute().isoformat())
         db().execute("DELETE FROM event WHERE COALESCE(bis, datum) < ?", ((heute() - timedelta(days=7)).isoformat(),))
         db().execute("DELETE FROM event_seite WHERE geholt < ?", ((heute() - timedelta(days=60)).isoformat(),))
     finally:
@@ -2776,7 +2783,7 @@ document.getElementById("datum").addEventListener("change", e => {
   <li><a class="text" href="{{ url_for('events_staedte') }}">Stadtkalender im Umkreis ›</a></li>
   </ul></details>
 {% endif %}
-<p class="klein">Fahrzeiten ab Gernsheim ohne Stau. Wird täglich um 8 Uhr aktualisiert, donnerstags kommt die Wochenübersicht. Vor dem Losfahren kurz beim Veranstalter prüfen.</p>
+<p class="klein">Fahrzeiten ab Gernsheim ohne Stau. Wird donnerstags um 8 Uhr aktualisiert, danach kommt die Wochenübersicht. Vor dem Losfahren kurz beim Veranstalter prüfen.</p>
 {% endblock %}""",
 
 "events_staedte.html": """{% extends "base.html" %}
@@ -2990,7 +2997,8 @@ if __name__ == "__main__":
         with app.app_context():
             print(f"{reihen_fortsetzen()} Folgetermin(e) angelegt.")
             erinnern()
-            events_holen()
+            if events_faellig():
+                events_holen()
             events_wochenuebersicht()
     elif befehl == "events":
         with app.app_context():
