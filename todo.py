@@ -7,6 +7,7 @@ Erinnerungen:  python todo.py erinnern    (täglich per Timer; schickt Vorfriste
 Testnachricht: python todo.py testpush
 Sendungen:     python todo.py mails      (per Timer stündlich; holt Tracking-Links aus neuen Mails)
 Ausflüge:      Startliste in ausfluege_start.json (neue Einträge kommen beim Start dazu)
+Events:        python todo.py events     (Termine aus dem Umkreis holen; läuft täglich mit den Erinnerungen, siehe events.py)
 Pi-Projekte:   Startliste in pi_projekte_start.json (wird einmal eingelesen)
 
 Umgebungsvariablen:
@@ -44,6 +45,8 @@ from zoneinfo import ZoneInfo
 from flask import Flask, abort, g, redirect, render_template, request, session, url_for
 from jinja2 import DictLoader
 from markupsafe import Markup, escape
+
+import events as quellen
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "bitte-aendern")
@@ -187,6 +190,29 @@ CREATE TABLE IF NOT EXISTS besuch (
     notiz      TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS ix_besuch ON besuch(ausflug_id);
+CREATE TABLE IF NOT EXISTS event (
+    id         INTEGER PRIMARY KEY,
+    quelle     TEXT NOT NULL,
+    schluessel TEXT NOT NULL,
+    titel      TEXT NOT NULL,
+    datum      TEXT NOT NULL,
+    bis        TEXT,
+    zeit       TEXT NOT NULL DEFAULT '',
+    ort        TEXT NOT NULL DEFAULT '',
+    plz        TEXT NOT NULL DEFAULT '',
+    adresse    TEXT NOT NULL DEFAULT '',
+    minuten    INTEGER NOT NULL,
+    kategorie  TEXT NOT NULL,
+    link       TEXT NOT NULL DEFAULT '',
+    text       TEXT NOT NULL DEFAULT '',
+    entdeckt   TEXT NOT NULL,
+    gemerkt    INTEGER NOT NULL DEFAULT 0,
+    aus        INTEGER NOT NULL DEFAULT 0,
+    veranstaltung_id INTEGER REFERENCES veranstaltung(id) ON DELETE SET NULL,
+    UNIQUE (quelle, schluessel)
+);
+CREATE INDEX IF NOT EXISTS ix_event ON event(datum);
+CREATE TABLE IF NOT EXISTS event_seite (url TEXT PRIMARY KEY, geholt TEXT NOT NULL, daten TEXT NOT NULL);
 """
 
 
@@ -743,7 +769,8 @@ def wiederholung_text(schluessel):
 @app.context_processor
 def immer_dabei():
     return {"version": VERSION, "wiederholungen": WIEDERHOLUNGEN, "reisetage": reisetage,
-            "dauer": DAUER, "wetter": WETTER, "parken": PARKEN, "kategorien": KATEGORIEN, "pause_monate": PAUSE_MONATE}
+            "dauer": DAUER, "wetter": WETTER, "parken": PARKEN, "kategorien": KATEGORIEN, "pause_monate": PAUSE_MONATE,
+            "event_kategorien": quellen.KATEGORIEN}
 
 
 # ---------------------------------------------------------------- Login
@@ -1721,6 +1748,232 @@ def einplanen(aid):
     return redirect(url_for("veranstaltung", vid=cur.lastrowid))
 
 
+# ---------------------------------------------------------------- Events (Termine aus dem Umkreis)
+
+EVENT_FELDER = ("titel", "datum", "bis", "zeit", "ort", "plz", "adresse", "minuten", "kategorie", "link", "text")
+DAUERLAEUFER = 14          # Tage: was länger geht, steht am Ende der Seite und nicht in der Wochenübersicht
+SEITE_GUELTIG = 7          # Tage, die eine Detailseite zwischengespeichert wird
+EVENT_ZEITRAUM = {"we": "dieses Wochenende", "4w": "nächste 4 Wochen", "": "alle"}
+SPERRE = 6 * 60            # Sekunden ohne Lebenszeichen, nach denen ein abgebrochener Abruf nicht mehr blockiert
+
+
+class Seitenspeicher:
+    """Zwischenspeicher für Detailseiten in der Datenbank (gleichmäßig verteilt abgelaufen)."""
+
+    def lesen(self, url):
+        z = db().execute("SELECT * FROM event_seite WHERE url = ?", (url,)).fetchone()
+        if not z or (heute() - date.fromisoformat(z["geholt"])).days >= SEITE_GUELTIG:
+            return None
+        return json.loads(z["daten"])
+
+    def schreiben(self, url, daten):
+        # Beim allerersten Abruf Alter verteilen, damit nicht jede Woche alle Seiten am selben Tag fällig sind
+        neu = not db().execute("SELECT 1 FROM event_seite WHERE url = ?", (url,)).fetchone()
+        tag_ = heute() - timedelta(days=random.randrange(SEITE_GUELTIG) if neu else 0)
+        db().execute("INSERT OR REPLACE INTO event_seite (url, geholt, daten) VALUES (?, ?, ?)",
+                     (url, tag_.isoformat(), json.dumps(daten, ensure_ascii=False)))
+        stand_setzen("events_laeuft", str(time.time()))  # Lebenszeichen
+        db().commit()
+
+
+def events_status():
+    return json.loads(stand_lesen("events_status") or "{}")
+
+
+def events_laeuft():
+    seit = float(stand_lesen("events_laeuft") or 0)
+    return bool(seit) and time.time() - seit < SPERRE
+
+
+def events_speichern(name, liste):
+    """Termine einer Quelle abgleichen: neue dazu, bekannte aktualisieren, verschwundene (abgesagte) weg –
+    außer sie sind gemerkt oder eingeplant. Was eine andere Quelle schon hat, kommt nicht doppelt."""
+    andere = [dict(r) for r in db().execute("SELECT * FROM event WHERE quelle != ?", (name,))]
+    da = {r["schluessel"] for r in db().execute("SELECT schluessel FROM event WHERE quelle = ?", (name,))}
+    gesehen, neu = set(), 0
+    for t in liste:
+        schluessel = "|".join((quellen.worte(t["titel"]), t["datum"], quellen.norm(t["ort"]), quellen.worte(t["adresse"])))
+        if schluessel not in da and any(quellen.gleiche(t, a) for a in andere):
+            continue
+        gesehen.add(schluessel)
+        neu += schluessel not in da
+        db().execute(f"INSERT INTO event (quelle, schluessel, entdeckt, {', '.join(EVENT_FELDER)}) "
+                     f"VALUES (?, ?, ?, {', '.join('?' * len(EVENT_FELDER))}) ON CONFLICT(quelle, schluessel) DO UPDATE SET "
+                     + ", ".join(f"{f} = excluded.{f}" for f in EVENT_FELDER),
+                     (name, schluessel, heute().isoformat(), *[t[f] for f in EVENT_FELDER]))
+    for weg in da - gesehen:
+        db().execute("DELETE FROM event WHERE quelle = ? AND schluessel = ? AND gemerkt = 0 AND aus = 0"
+                     " AND veranstaltung_id IS NULL AND datum > ?", (name, weg, heute().isoformat()))
+    db().commit()
+    return neu
+
+
+def events_holen():
+    """Alle Quellen nacheinander; fällt eine aus, bleiben ihre bisherigen Termine stehen."""
+    if events_laeuft():
+        print("Ein Abruf läuft schon.")
+        return
+    stand_setzen("events_laeuft", str(time.time()))
+    db().commit()
+    try:
+        holen = quellen.Holer(Seitenspeicher())
+        for name in quellen.QUELLEN:
+            stand_setzen("events_laeuft", str(time.time()))
+            db().commit()
+            eintrag = {"wann": datetime.now(ZoneInfo("Europe/Berlin")).strftime("%Y-%m-%d %H:%M")}
+            try:
+                liste = quellen.einsammeln(name, holen, heute())
+                eintrag["neu"], eintrag["anzahl"] = events_speichern(name, liste), len(liste)
+            except Exception as fehler:  # eine geänderte Seite darf die anderen Quellen nicht aufhalten
+                db().rollback()
+                eintrag["fehler"] = f"{type(fehler).__name__}: {fehler}"[:300]
+            print(f"{name}: {eintrag}")
+            stand_setzen("events_status", json.dumps({**events_status(), name: eintrag}, ensure_ascii=False))
+            db().commit()
+        db().execute("DELETE FROM event WHERE COALESCE(bis, datum) < ?", ((heute() - timedelta(days=7)).isoformat(),))
+        db().execute("DELETE FROM event_seite WHERE geholt < ?", ((heute() - timedelta(days=60)).isoformat(),))
+    finally:
+        stand_setzen("events_laeuft", "0")
+        db().commit()
+
+
+def dauerlaeufer(e):
+    return bool(e["bis"]) and (date.fromisoformat(e["bis"]) - date.fromisoformat(e["datum"])).days >= DAUERLAEUFER
+
+
+def wochenende():
+    """Freitag und Sonntag dieser Woche (am Wochenende selbst: das laufende)."""
+    freitag = heute() + timedelta(days=4 - heute().weekday())
+    return freitag, freitag + timedelta(days=2)
+
+
+def events_liste(von, bis=None, kategorie="", minuten=0):
+    """Nicht ausgeblendete Events, die den Zeitraum berühren."""
+    return db().execute(
+        "SELECT * FROM event WHERE aus = 0 AND COALESCE(bis, datum) >= ? AND datum <= ? AND kategorie LIKE ? AND minuten <= ?"
+        " ORDER BY datum, minuten, titel",
+        (von.isoformat(), bis.isoformat() if bis else "9999", kategorie or "%", minuten or 999)).fetchall()
+
+
+def event_oder_404(eid):
+    return db().execute("SELECT * FROM event WHERE id = ?", (eid,)).fetchone() or abort(404)
+
+
+def zurueck_zu(standard):
+    ziel = request.form.get("zurueck", "")
+    return redirect(ziel if ziel.startswith("/") and not ziel.startswith(("//", "/\\")) else standard)
+
+
+@app.route("/events")
+def events():
+    f = {"zeit": request.args.get("zeit", "4w"), "kat": request.args.get("kat", ""),
+         "fahrzeit": request.args.get("fahrzeit", 0, type=int)}
+    f["zeit"] = f["zeit"] if f["zeit"] in EVENT_ZEITRAUM else "4w"
+    f["kat"] = f["kat"] if f["kat"] in quellen.KATEGORIEN else ""
+    von, bis = heute(), None
+    if f["zeit"] == "we":
+        freitag, bis = wochenende()
+        von = max(von, freitag)
+    elif f["zeit"] == "4w":
+        bis = von + timedelta(days=28)
+    alle = events_liste(von, bis, f["kat"], f["fahrzeit"])
+    tage = {}
+    for e in alle:
+        if not dauerlaeufer(e):
+            tage.setdefault(max(e["datum"], von.isoformat()), []).append(e)
+    status = events_status()
+    return render_template("events.html", f=f, zeitraeume=EVENT_ZEITRAUM, tage=sorted(tage.items()),
+                           lange=[e for e in alle if dauerlaeufer(e)], anzahl=len(alle),
+                           gemerkt=[e for e in events_liste(heute()) if e["gemerkt"]],
+                           status=status, fehler=[n for n, s in status.items() if s.get("fehler")],
+                           zuletzt=max((s["wann"] for s in status.values()), default=""), laeuft=events_laeuft())
+
+
+@app.route("/events/abrufen", methods=["POST"])
+def events_abrufen():
+    """Startet den Abruf im Hintergrund – beim ersten Mal dauert er mehrere Minuten."""
+    if not events_laeuft():
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "events"], stdin=subprocess.DEVNULL,
+                         cwd=os.path.dirname(os.path.abspath(__file__)), start_new_session=True)
+        time.sleep(1.5)  # damit die Seite gleich „läuft“ zeigt
+    return redirect(url_for("events"))
+
+
+@app.route("/e/<int:eid>")
+def event(eid):
+    e = event_oder_404(eid)
+    vorlagen = db().execute("SELECT * FROM vorlage ORDER BY name").fetchall()
+    return render_template("event.html", e=e, vorlagen=vorlagen, tag_vorschlag=max(e["datum"], heute().isoformat()))
+
+
+@app.route("/e/<int:eid>/merken", methods=["POST"])
+def event_merken(eid):
+    e = event_oder_404(eid)
+    db().execute("UPDATE event SET gemerkt = ? WHERE id = ?", (0 if e["gemerkt"] else 1, eid))
+    db().commit()
+    return zurueck_zu(url_for("event", eid=eid))
+
+
+@app.route("/e/<int:eid>/aus", methods=["POST"])
+def event_aus(eid):
+    """Ausblenden – gilt für alle Termine mit demselben Titel am selben Ort."""
+    e = event_oder_404(eid)
+    db().execute("UPDATE event SET aus = ?, gemerkt = 0 WHERE titel = ? AND ort = ?", (0 if e["aus"] else 1, e["titel"], e["ort"]))
+    db().commit()
+    return zurueck_zu(url_for("events")) if not e["aus"] else redirect(url_for("event", eid=eid))
+
+
+@app.route("/e/<int:eid>/einplanen", methods=["POST"])
+def event_einplanen(eid):
+    e = event_oder_404(eid)
+    if e["veranstaltung_id"]:
+        return redirect(url_for("veranstaltung", vid=e["veranstaltung_id"]))
+    tag_ = iso_datum(request.form.get("datum")) or e["datum"]
+    notiz_ = "\n".join(t for t in (e["zeit"], ", ".join(x for x in (e["adresse"], f"{e['plz']} {e['ort']}".strip()) if x),
+                                   f"{e['minuten']} Min. Fahrt", e["link"]) if t)
+    cur = db().execute("INSERT INTO veranstaltung (titel, notiz, angelegt, datum) VALUES (?, ?, ?, ?)",
+                       (e["titel"], notiz_, heute().isoformat(), tag_))
+    punkte_anlegen(cur.lastrowid, vorlage_punkte(request.form.get("vorlage", type=int)))
+    db().execute("UPDATE event SET veranstaltung_id = ? WHERE id = ?", (cur.lastrowid, eid))
+    db().commit()
+    return redirect(url_for("veranstaltung", vid=cur.lastrowid))
+
+
+def events_wochenuebersicht():
+    """Donnerstags (oder am Freitag nachgeholt) eine Nachricht: das Wochenende und neu entdeckte Termine zum Vormerken."""
+    woche = "-".join(map(str, heute().isocalendar()[:2]))
+    if heute().weekday() not in (3, 4) or stand_lesen("events_gemeldet") == woche:
+        return False
+    freitag, sonntag = wochenende()
+    we = [e for e in events_liste(freitag, sonntag) if not dauerlaeufer(e)]
+    teile = []
+    for kat, name in quellen.KATEGORIEN.items():
+        passend, titel = [], set()
+        for e in we:
+            if e["kategorie"] == kat and (e["titel"], e["ort"]) not in titel:
+                titel.add((e["titel"], e["ort"]))
+                passend.append(e)
+        if passend:
+            zeilen_ = [f"– {WOCHENTAGE[date.fromisoformat(max(e['datum'], freitag.isoformat())).weekday()]} "
+                       f"{e['titel'][:70]}, {e['ort']} ({e['minuten']} Min.)" for e in passend[:4]]
+            mehr = f"\n  + {len(passend) - 4} weitere" if len(passend) > 4 else ""
+            teile.append(f"{name}:\n" + "\n".join(zeilen_) + mehr)
+    seit = (heute() - timedelta(days=7)).isoformat()
+    vormerken = [e for e in events_liste(sonntag + timedelta(days=1), heute() + timedelta(days=70))
+                 if e["datum"] > sonntag.isoformat() and e["entdeckt"] >= seit and e["kategorie"] in ("burg", "boerse")]
+    if vormerken:
+        teile.append("Neu zum Vormerken:\n" + "\n".join(
+            f"– {date.fromisoformat(e['datum']):%d.%m.} {e['titel'][:70]}, {e['ort']}" for e in vormerken[:5]))
+    if not teile:
+        return False
+    if push(f"Wochenende {freitag:%d.%m.}–{sonntag:%d.%m.}", "\n\n".join(teile),
+            f"{BASE_URL}/events?zeit=we" if BASE_URL else None):
+        stand_setzen("events_gemeldet", woche)
+        db().commit()
+        return True
+    return False
+
+
 # ---------------------------------------------------------------- Vorlagen fürs HTML
 
 # ---------------------------------------------------------------- Schreibtisch-Display
@@ -1835,7 +2088,7 @@ button.mini{width:auto;margin:0;padding:.2rem .7rem;font-size:.85rem;display:inl
 </style>
 </head><body>
 {% block header %}<header><strong>To-Do</strong>
-<a href="{{ url_for('index') }}">Übersicht</a><a href="{{ url_for('sendungen') }}">Sendungen</a><a href="{{ url_for('ausfluege') }}">Ausflüge</a><a href="{{ url_for('pi_projekte') }}">Pi</a><a href="{{ url_for('vorlagen') }}">Vorlagen</a></header>{% endblock %}
+<a href="{{ url_for('index') }}">Übersicht</a><a href="{{ url_for('sendungen') }}">Sendungen</a><a href="{{ url_for('ausfluege') }}">Ausflüge</a><a href="{{ url_for('events') }}">Events</a><a href="{{ url_for('pi_projekte') }}">Pi</a><a href="{{ url_for('vorlagen') }}">Vorlagen</a></header>{% endblock %}
 <main>{% block inhalt %}{% endblock %}
 <p class="version">{{ version }}</p></main>
 <script>
@@ -2411,6 +2664,100 @@ document.getElementById("datum").addEventListener("change", e => {
 </div>
 {% endblock %}""",
 
+"events.html": """{% extends "base.html" %}
+{% block titel %}Events{% endblock %}
+{% macro zeile(e, mit_datum=False) %}
+    <li><a class="text" href="{{ url_for('event', eid=e.id) }}"><span class="t">{{ e.titel }}</span>
+      <span class="klein">{% if mit_datum %}{{ e|zeitraum }} · {% endif %}{{ e.ort }} · {{ e.minuten }} Min.{% if e.zeit %} · {{ e.zeit }}{% endif %} · {{ event_kategorien[e.kategorie] }}
+        {%- if e.bis and not mit_datum %} · bis {{ e.bis|tag }}{% endif %}{% if e.veranstaltung_id %} · eingeplant{% endif %}</span></a>
+      <form method="post" action="{{ url_for('event_merken', eid=e.id) }}" style="margin:0;flex:none"><input type="hidden" name="zurueck" value="{{ request.full_path }}"><button class="mini {{ '' if e.gemerkt else 'zweit' }}">{{ 'Gemerkt' if e.gemerkt else 'Merken' }}</button></form></li>
+{% endmacro %}
+{% block inhalt %}
+<div class="karte">
+  <div class="kopf"><h2>Events</h2>
+    <form method="post" action="{{ url_for('events_abrufen') }}" style="margin:0"><button class="mini zweit" {{ 'disabled' if laeuft }}>{{ 'Wird abgerufen …' if laeuft else 'Aktualisieren' }}</button></form></div>
+  <form method="get">
+  <div class="zeile" style="margin-top:.5rem">
+    <select name="zeit" aria-label="Zeitraum" onchange="this.form.submit()">
+      {% for k, t in zeitraeume.items() %}<option value="{{ k }}" {{ 'selected' if f.zeit == k }}>{{ t }}</option>{% endfor %}
+    </select>
+    <select name="fahrzeit" aria-label="Fahrzeit" onchange="this.form.submit()">
+      <option value="">bis 1 Std. Fahrt</option>
+      {% for m in (15, 30, 45) %}<option value="{{ m }}" {{ 'selected' if f.fahrzeit == m }}>bis {{ m }} Min.</option>{% endfor %}
+    </select>
+  </div>
+  <select name="kat" aria-label="Art" onchange="this.form.submit()" style="margin-top:.5rem">
+    <option value="">alle Arten</option>
+    {% for k, t in event_kategorien.items() %}<option value="{{ k }}" {{ 'selected' if f.kat == k }}>{{ t }}</option>{% endfor %}
+  </select>
+  <noscript><button>Filtern</button></noscript>
+  </form>
+  {% if laeuft %}<p class="klein" style="margin-top:.5rem">Der erste Abruf dauert etwa 10 Minuten, danach geht es schneller. Seite später neu laden.</p>{% endif %}
+  {% if fehler %}<p class="dringend">Zuletzt nicht lesbar: {{ fehler|join(', ') }} – die bisherigen Termine bleiben stehen.</p>{% endif %}
+</div>
+
+{% if gemerkt %}
+<div class="karte"><h2>Gemerkt</h2><ul class="liste">{% for e in gemerkt %}{{ zeile(e, True) }}{% endfor %}</ul></div>
+{% endif %}
+
+{% for tag_, liste in tage %}
+<div class="karte"><h2>{{ tag_|tag }} <span class="meta" style="font-weight:normal">{{ tag_|abstand }}</span></h2>
+  <ul class="liste">{% for e in liste %}{{ zeile(e) }}{% endfor %}</ul></div>
+{% else %}
+{% if not lange %}<div class="karte"><p class="leer">{{ 'Nichts gefunden – andere Filter probieren.' if zuletzt else 'Noch nichts abgerufen – „Aktualisieren“ antippen.' }}</p></div>{% endif %}
+{% endfor %}
+
+{% if lange %}
+<details class="karte" {{ 'open' if not tage }}><summary>Läuft länger ({{ lange|length }})</summary>
+  <ul class="liste">{% for e in lange %}{{ zeile(e, True) }}{% endfor %}</ul></details>
+{% endif %}
+
+{% if status %}
+<details class="karte"><summary>Quellen (Stand {{ zuletzt|kurzzeit }})</summary>
+  <ul class="liste">
+  {% for n, s in status.items() %}<li><span class="text" style="flex:1;min-width:0">{{ n }}<span class="klein {{ 'dringend' if s.fehler }}">{{ s.fehler or (s.anzahl ~ ' Termine, ' ~ s.neu ~ ' neu') }}</span></span><span class="meta">{{ s.wann|kurzzeit }}</span></li>{% endfor %}
+  </ul></details>
+{% endif %}
+<p class="klein">Fahrzeiten ab Gernsheim ohne Stau. Wird täglich um 8 Uhr aktualisiert, donnerstags kommt die Wochenübersicht. Vor dem Losfahren kurz beim Veranstalter prüfen.</p>
+{% endblock %}""",
+
+"event.html": """{% extends "base.html" %}
+{% block titel %}{{ e.titel }}{% endblock %}
+{% block inhalt %}
+<h1><a href="{{ url_for('events') }}" style="color:inherit">‹ Events</a></h1>
+<div class="karte">
+  <h2>{{ e.titel }}</h2>
+  <p><strong>{{ e|zeitraum }}</strong>{% if e.zeit %} · {{ e.zeit }}{% endif %}</p>
+  <p>{% if e.adresse %}{{ e.adresse }}, {% endif %}{{ e.plz }} {{ e.ort }}</p>
+  <div class="chips"><span class="chip">{{ event_kategorien[e.kategorie] }}</span><span class="chip">{{ e.minuten }} Min.</span></div>
+  {% if e.text %}<p class="notiz">{{ e.text }}{{ ' …' if e.text|length == 600 }}</p>{% endif %}
+  <p class="klein">Quelle: {{ e.quelle }}</p>
+  <div class="aktionen" style="margin-top:.7rem">
+    {% if e.link %}<a class="knopf" href="{{ e.link }}" target="_blank" rel="noopener noreferrer">Zur Seite</a>{% endif %}
+    <a class="knopf zweit" href="https://www.google.com/maps/dir/?api=1&destination={{ (e.adresse ~ ', ' ~ e.plz ~ ' ' ~ e.ort)|urlencode }}" target="_blank" rel="noopener noreferrer">Route</a>
+  </div>
+</div>
+
+{% if e.veranstaltung_id %}
+<div class="karte hinweis"><a href="{{ url_for('veranstaltung', vid=e.veranstaltung_id) }}" style="color:var(--akzent)">Eingeplant – zur Veranstaltung ›</a></div>
+{% else %}
+<form class="karte" method="post" action="{{ url_for('event_einplanen', eid=e.id) }}">
+  <h2>Einplanen</h2>
+  <div class="zeile">
+    <input type="date" name="datum" value="{{ tag_vorschlag }}" min="{{ tag_vorschlag }}" {% if e.bis %}max="{{ e.bis }}"{% endif %} required aria-label="Tag">
+    <select name="vorlage" aria-label="Vorlage"><option value="">ohne Vorlage</option>
+      {% for t in vorlagen %}<option value="{{ t.id }}" {{ 'selected' if t.name == 'Ausflug' }}>{{ t.name }}</option>{% endfor %}</select>
+  </div>
+  <button>Als Veranstaltung übernehmen</button>
+</form>
+{% endif %}
+
+<div class="aktionen">
+  <form method="post" action="{{ url_for('event_merken', eid=e.id) }}"><button class="zweit">{{ 'Nicht mehr merken' if e.gemerkt else 'Merken' }}</button></form>
+  <form method="post" action="{{ url_for('event_aus', eid=e.id) }}"><button class="warn">{{ 'Wieder anzeigen' if e.aus else 'Ausblenden' }}</button></form>
+</div>
+{% endblock %}""",
+
 "pi.html": """{% extends "base.html" %}
 {% block titel %}Pi-Projekte{% endblock %}
 {% block inhalt %}
@@ -2570,6 +2917,11 @@ if __name__ == "__main__":
         with app.app_context():
             print(f"{reihen_fortsetzen()} Folgetermin(e) angelegt.")
             erinnern()
+            events_holen()
+            events_wochenuebersicht()
+    elif befehl == "events":
+        with app.app_context():
+            events_holen()
     elif befehl == "mails":
         with app.app_context():
             print(f"{mails_abrufen()} neue Sendung(en).")
