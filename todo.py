@@ -1873,7 +1873,7 @@ def staedte_holen():
             if not angaben.get("seite") and alt.get("seite"):
                 angaben["seite"] = alt["seite"]
             # nichts gelesen, obwohl es früher ging: wohl eine Störung – bisherige Termine stehen lassen
-            if liste or (liste is not None and angaben.get("fehler") in (None, "keine passenden Termine")):
+            if liste or (liste is not None and not angaben.get("fehler")):
                 events_speichern(f"Stadt {name}", liste)
             stand[name] = angaben
             stand_setzen("staedte_status", json.dumps(stand, ensure_ascii=False))
@@ -2781,7 +2781,7 @@ document.getElementById("datum").addEventListener("change", e => {
 {% block inhalt %}
 <h1><a href="{{ url_for('events') }}" style="color:inherit">‹ Events</a></h1>
 <div class="karte"><h2>Stadtkalender</h2>
-  <p class="klein">{{ gut }} von {{ zeilen|length }} Städten liefern Termine. Doppelte aus anderen Quellen zählen nicht mit.</p>
+  <p class="klein">{{ gut }} von {{ zeilen|length }} Stadtkalendern sind lesbar. Die Zahl rechts sind die Termine, die daraus übernommen wurden; doppelte aus anderen Quellen zählen nicht mit. Kalender mit 0 haben gerade nichts Passendes.</p>
   <ul class="liste">
   {% for n, a, zahl in zeilen %}
     <li><span class="text" style="flex:1;min-width:0">{{ n }}<span class="klein {{ 'dringend' if a.fehler }}">{{ a.fehler or (a.weg or 'noch nicht abgerufen') }}{% if a.passend is defined and not a.fehler %} · {{ a.passend }} passend{% endif %}</span></span>

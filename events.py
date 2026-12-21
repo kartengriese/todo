@@ -62,7 +62,10 @@ class Holer:
     def __call__(self, url):
         if not self.erlaubt(url):
             raise PermissionError(f"robots.txt verbietet {url}")
-        return self._laden(url)
+        try:
+            return self._laden(url)
+        except TimeoutError:  # langsame Stadtseiten: ein zweiter Versuch
+            return self._laden(url)
 
 
 def suppe(html):
@@ -536,7 +539,7 @@ def gleiche(a, b):
     if norm(a["ort"]) != norm(b["ort"]) or a["datum"] > (b["bis"] or b["datum"]) or b["datum"] > (a["bis"] or a["datum"]):
         return False
     stamm = norm(a["ort"]).split(" ")[0][:-1] or "?"        # 'Alzeyer Fastnachtsumzug' = 'Großer Fastnachtszug in Alzey'
-    wa, wb = ({w.replace("umzug", "zug") for w in re.sub(r"\b\d+\b", "", worte(x["titel"])).split() if not w.startswith(stamm)}
+    wa, wb = ({w.replace("umzug", "zug") for w in re.sub(r"\b\d+\b", "", worte(x["titel"].replace("-", ""))).split() if not w.startswith(stamm)}
               - _FUELL for x in (a, b))
     if not wa or not wb:
         return worte(a["titel"]) == worte(b["titel"])

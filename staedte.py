@@ -71,7 +71,7 @@ Gorxheimertal=gorxheimertal.de
 Grasellenbach=grasellenbach.de
 Hochheim=hochheim.de
 Otzberg=otzberg.de
-Wald-Michelbach=gemeinde-wald-michelbach.de
+Wald-Michelbach=wald-michelbach.de
 Abtsteinach=abtsteinach.de
 Dreieich=dreieich.de
 Münster=muenster-hessen.de
@@ -90,7 +90,7 @@ Walluf=walluf.de
 Babenhausen=babenhausen.de
 Wiesbaden=wiesbaden.de/freizeit/veranstaltungskalender/veranstaltungssuche
 Eltville=eltville.de
-Liederbach=liederbach-taunus.de
+Liederbach=gemeinde-liederbach.de
 Frankfurt=frankfurt.de
 Rodgau=rodgau.de
 Schaafheim=schaafheim.de
@@ -170,7 +170,7 @@ MONATE = {"jan": 1, "feb": 2, "mär": 3, "mar": 3, "apr": 4, "mai": 5, "jun": 6,
           "nov": 11, "dez": 12}
 _M = (r"(?:jan(?:uar)?|feb(?:ruar)?|märz?|mar|apr(?:il)?|mai|juni?|juli?|aug(?:ust)?|sept?(?:ember)?|okt(?:ober)?|nov(?:ember)?|"
       r"dez(?:ember)?)(?![a-zäöü])\.?")
-_TAG = rf"\d{{1,2}}(?:\.\s?\d{{1,2}}\.|\.?\s?{_M})(?:\s?(?:20)?\d\d(?!\d|[:.]\d|\s?uhr))?"
+_TAG = rf"\d{{1,2}}(?:\.\s{{0,9}}\d{{1,2}}\.|\.?\s{{0,30}}{_M})(?:\s{{0,9}}(?:20)?\d\d(?!\d|[:.]\d|\s?uhr))?"
 DATUM = re.compile(rf"(?<![\d.])({_TAG})|(?<!\d)(20\d\d-\d\d-\d\d)", re.I)
 BEREICH = re.compile(rf"(?<![\d.])(\d{{1,2}}\.(?:\s?(?:\d{{1,2}}\.|{_M}))?(?:\s?20\d\d)?)\s*(?:-|–|—|bis(?: zum)?|und|\+|/)\s*"
                      rf"(?:(?:mo|di|mi|do|fr|sa|so)[a-z]*\.?,?\s*)?({_TAG})", re.I)
@@ -190,7 +190,7 @@ def brauchbar(titel):
         return False
     if re.match(r"(für (kinder|familien)|immer |jeden |bei der |an diesem|am \w+ (die|der)|gemeinsame |ein bunter|schauplatz)", titel, re.I):
         return False
-    if re.search(r"melden!?$|\bsind eingeladen|freuen wir|findet .* statt", titel, re.I):
+    if re.search(r"melden!?$|\bsind eingeladen|freuen wir|findet .* statt|dieser kategorie|alle veranstaltungen", titel, re.I):
         return False
     worte = ev.worte(titel).split()
     return len(worte) == 1 and worte[0] in {"flohmarkt", "kerb", "kerwe", "volksfest"} or not set(worte) <= GATTUNG
@@ -202,7 +202,7 @@ def datum_lesen(text, heute):
     if m := re.match(r"(20\d\d)-(\d\d)-(\d\d)", text):
         teile = int(m[1]), int(m[2]), int(m[3])
     else:
-        m = re.match(rf"(\d{{1,2}})\.?\s?(?:(\d{{1,2}})\.|({_M}))\s?(\d{{2,4}})?", text)
+        m = re.match(rf"(\d{{1,2}})\.?\s*(?:(\d{{1,2}})\.|({_M}))\s*(\d{{2,4}})?", text)
         if not m:
             return None
         monat = int(m[2]) if m[2] else MONATE[m[3][:3]]
@@ -279,7 +279,7 @@ def kalender_finden(holen, name, start):
     """Startseite -> beste Kalenderseiten (höchstens drei, beste zuerst)."""
     html = holen(start)
     plz = set(re.findall(r"(?<!\d)[1-9]\d{4}(?= [A-ZÄÖÜ])", ev.suppe(html).get_text(" ")))
-    if plz and not plz & set(ev.ORTE["plz"]):  # gleichnamiger Ort woanders, z. B. Reichelsheim in der Wetterau
+    if plz and not {p[:2] for p in plz} & ev.REGIONEN:  # gleichnamiger Ort woanders, z. B. Reichelsheim in der Wetterau
         raise LookupError(f"andere Stadt (PLZ {', '.join(sorted(plz)[:2])})")
     stamm = ev.worte(name).split()[0][:7]
     alle = links(ev.suppe(html), start, stamm)
@@ -374,7 +374,8 @@ def aus_liste(s, seite, heute):
             t.append(f" {m[0]} ")
     for x in s.find_all(class_=re.compile(r"datepicker|em-cal|calendar-(grid|table|month)|monat", re.I)):
         if not x.decomposed and len(re.findall(r"\b\d{1,2}\b", x.get_text(" "))) > 27 and x.name != "body":
-            x.decompose()  # Monatsblatt neben der Liste
+            if len(x.get_text()) < 900 or "em-cal" in " ".join(x.get("class") or []):
+                x.decompose()  # Monatsblatt neben der Liste
     gesehen, kaesten, spaeter = set(), 0, []
     for k in s.find_all(["a", "h2", "h3", "h4", "h5", "strong"]):
         roh = ev.text_aus(k)
@@ -390,7 +391,7 @@ def aus_liste(s, seite, heute):
         if block is None or block.name in ("html", "[document]"):
             continue
         text = ev.sauber(block.get_text(" "))
-        if eigen or len(text) <= 900 and len({m[0] for m in DATUM.finditer(text)}) <= 3:
+        if eigen or len(text) <= 1500 and len({m[0] for m in DATUM.finditer(text)}) <= 3:
             stelle = text                                         # eigener Kasten je Termin
             kaesten += 1
         else:                                                     # Liste mit Zwischenüberschriften: letztes Datum davor
@@ -414,7 +415,7 @@ def aus_liste(s, seite, heute):
         if schluessel in gesehen:
             continue
         gesehen.add(schluessel)
-        eintrag = titel, von, bis, uhrzeit(stelle if len(stelle) <= 900 else ""), "", link
+        eintrag = titel, von, bis, uhrzeit(stelle if len(stelle) <= 1500 else ""), "", link
         if stelle is text:
             yield eintrag
         else:
@@ -515,7 +516,10 @@ def stadt_lesen(name, adresse, heute, bekannt=None):
     if not kandidaten and not roh:
         angaben["fehler"] = "kein Kalender auf der Startseite gefunden"
     elif not roh:
-        angaben["fehler"] = fehler or ("keine passenden Termine" if angaben.get("daten") else "Kalender lädt nur per JavaScript oder ist leer")
+        if angaben.get("daten") and not fehler:
+            angaben["weg"] = "Liste"  # gelesen, gerade nur nichts Passendes dabei
+        else:
+            angaben["fehler"] = fehler or "Kalender lädt nur per JavaScript oder ist leer"
     termine = {}
     for titel, von, bis, zeit, ort, link in roh:
         t = ev.termin(titel, von, bis, zeit, name, "", ort, link)
@@ -535,5 +539,5 @@ def stadt_lesen(name, adresse, heute, bekannt=None):
             liste.append({**t, "bis": bis.isoformat() if bis > von else None})
     angaben["passend"] = len(liste)
     for t in liste:
-        t["zeit"] = re.sub(r"^(\d\d:\d\d)–23:59 Uhr$", r"ab \1 Uhr", t["zeit"])
+        t["zeit"] = "" if t["zeit"].startswith("ab 00:00") else re.sub(r"^(\d\d:\d\d)–23:59 Uhr$", r"ab \1 Uhr", t["zeit"])
     return liste, angaben
