@@ -1026,7 +1026,7 @@ VERSAND = re.compile(r"versand|versendet|verschickt|unterwegs|sendung|lieferung|
                      r"abhol|packstation|shipped|shipping|"
                      r"dispatched|on (its|the) way|tracking|geliefert|delivered", re.I)
 # Betreff einer Zustellmail -> Sendung gilt als angekommen
-ZUGESTELLT = re.compile(r"^\W*(zugestellt|geliefert|delivered)\b|wurde\s+(erfolgreich\s+)?(zugestellt|geliefert)|"
+ZUGESTELLT = re.compile(r"(^\W*|:\s*)(zugestellt|geliefert|delivered)\b|wurde\s+(erfolgreich\s+)?(zugestellt|geliefert)|"
                         r"ist\s+zugestellt|(has been|was) delivered|ist angekommen", re.I)
 # Status aus dem Betreff – der erste Treffer zählt
 STATUS = [
@@ -1183,17 +1183,61 @@ def sendung_aus_mail(msg):
             "message_id": str(msg["message-id"] or "").strip() or None}
 
 
+BESTELLNR = re.compile(r"(?:bestell|order|auftrag)\w*\s*(?:nr\.?|nummer|number|no\.?|#)?\s*:?\s*#?\s*([A-Z0-9][A-Z0-9-]{3,})", re.I)
+
+
+def schluessel(betreff):
+    """Woran man Mails zur selben Bestellung im Betreff erkennt: Bestellnummer, sonst der Text nach dem
+    Status-Präfix ('Versendet: „Acer SD Kartenleser…“' -> 'acersdkartenleser')."""
+    for m in BESTELLNR.finditer(betreff or ""):
+        if any(c.isdigit() for c in m[1]):
+            return "nr:" + m[1].upper()
+    if m := re.match(r"^[^:„\"]{2,40}:\s*(.+)$", betreff or ""):
+        rest = re.sub(r"\W+", "", m[1].lower())
+        if len(rest) >= 8:
+            return "text:" + rest
+    return None
+
+
+def nachfolger_von(absender, betreff, nummer, vor_id=None):
+    """Sendung, zu der eine Statusmail (kommt heute, zugestellt …) ohne passende Nummer gehört:
+    1. die einzige Sendung vom selben Absender mit derselben Bestellnummer bzw. demselben Artikel im Betreff,
+    2. sonst die einzige offene Sendung vom selben Absender."""
+    if not absender:
+        return None
+    seit = (heute() - timedelta(days=60)).isoformat()
+    sql, werte = "SELECT * FROM sendung WHERE absender = ? AND datum >= ?", [absender, seit]
+    if vor_id:
+        sql, werte = sql + " AND id < ?", werte + [vor_id]
+    alle = db().execute(sql, werte).fetchall()
+    if k := schluessel(betreff):
+        treffer = [a for a in alle if k in {schluessel(b["betreff"]) for b in db().execute(
+            "SELECT betreff FROM sendung_mail WHERE sendung_id = ? UNION SELECT ?", (a["id"], a["betreff"]))}]
+        if len(treffer) == 1:
+            return treffer[0]
+        if treffer:
+            return None  # mehrdeutig
+    offen = [a for a in alle if not a["angekommen"] and (nummer is None or a["nummer"] is None)]
+    return offen[0] if len(offen) == 1 else None
+
+
 def sendung_finden(s):
-    """Bekannte Sendung zu einer Mail: gleiche Sendungsnummer oder gleicher Link. Sonst, bei Statusmails
-    (kommt heute, zugestellt …) ohne passende Nummer: die einzige offene Sendung vom selben Absender."""
+    """Bekannte Sendung zu einer Mail: gleiche Sendungsnummer oder gleicher Link, bei Statusmails sonst nachfolger_von()."""
     alt = db().execute("SELECT * FROM sendung WHERE (nummer = ? AND nummer IS NOT NULL) OR (link = ? AND link IS NOT NULL)",
                        (s["nummer"], s["link"])).fetchone()
-    if alt or s["status"] in (None, "Versendet") or not s["absender"]:
+    if alt or s["status"] in (None, "Versendet"):
         return alt
-    kandidaten = db().execute(
-        "SELECT * FROM sendung WHERE absender = ? AND angekommen IS NULL AND datum >= ? AND (? IS NULL OR nummer IS NULL)",
-        (s["absender"], (heute() - timedelta(days=60)).isoformat(), s["nummer"])).fetchall()
-    return kandidaten[0] if len(kandidaten) == 1 else None
+    return nachfolger_von(s["absender"], s["betreff"], s["nummer"])
+
+
+def status_uebernehmen(alt, nummer, status, zeit):
+    """Nummer/Status einer zugeordneten Mail in die Sendung übernehmen (neuerer Status gewinnt, Zugestellt bleibt)."""
+    if nummer and not alt["nummer"]:
+        db().execute("UPDATE sendung SET nummer = ? WHERE id = ?", (nummer, alt["id"]))
+    if status and alt["status"] != "Zugestellt" and zeit >= (alt["status_zeit"] or ""):
+        db().execute("UPDATE sendung SET status = ?, status_zeit = ? WHERE id = ?", (status, zeit, alt["id"]))
+    if status == "Zugestellt" and not alt["angekommen"]:
+        db().execute("UPDATE sendung SET angekommen = ? WHERE id = ?", (zeit[:10], alt["id"]))
 
 
 def sendung_speichern(s):
@@ -1206,12 +1250,7 @@ def sendung_speichern(s):
     alt = sendung_finden(s)
     if alt:
         sid, neu = alt["id"], False
-        if s["nummer"] and not alt["nummer"]:
-            db().execute("UPDATE sendung SET nummer = ? WHERE id = ?", (s["nummer"], sid))
-        if s["status"] and alt["status"] != "Zugestellt" and s["zeit"] >= (alt["status_zeit"] or ""):
-            db().execute("UPDATE sendung SET status = ?, status_zeit = ? WHERE id = ?", (s["status"], s["zeit"], sid))
-        if s["status"] == "Zugestellt" and not alt["angekommen"]:
-            db().execute("UPDATE sendung SET angekommen = ? WHERE id = ?", (s["datum"], sid))
+        status_uebernehmen(alt, s["nummer"], s["status"], s["zeit"])
     else:
         if not s["link"] or s["status"] == "Zugestellt":
             return False  # Statusmail zu einer Sendung, die wir nicht kennen
@@ -1226,6 +1265,22 @@ def sendung_speichern(s):
     db().execute("INSERT OR IGNORE INTO sendung_mail (sendung_id, zeit, status, betreff, message_id) VALUES (?, ?, ?, ?, ?)",
                  (sid, s["zeit"], s["status"], s["betreff"], s["message_id"]))
     return neu
+
+
+def sendungen_zusammenfuehren():
+    """Einträge, die aus einer Statusmail entstanden sind (z. B. 'In Zustellung: …'), in die passende ältere
+    Sendung verschieben – räumt auch Doppelte auf, die vor dieser Zuordnung entstanden sind."""
+    for b in db().execute("SELECT * FROM sendung WHERE message_id IS NOT NULL ORDER BY id DESC").fetchall():
+        if status_aus(b["betreff"]) in (None, "Versendet"):
+            continue
+        ziel = nachfolger_von(b["absender"], b["betreff"], b["nummer"], vor_id=b["id"])
+        if not ziel:
+            continue
+        db().execute("UPDATE sendung_mail SET sendung_id = ? WHERE sendung_id = ?", (ziel["id"], b["id"]))
+        status_uebernehmen(ziel, b["nummer"], b["status"], b["status_zeit"] or "")
+        if b["angekommen"] and not ziel["angekommen"]:
+            db().execute("UPDATE sendung SET angekommen = ? WHERE id = ?", (b["angekommen"], ziel["id"]))
+        db().execute("DELETE FROM sendung WHERE id = ?", (b["id"],))
 
 
 def stand_lesen(schluessel):
@@ -1273,6 +1328,7 @@ def mails_abrufen():
                 stand_setzen("mail_uid", str(uid))
                 db().commit()
             stand_setzen("mail_uidvalidity", gueltig)
+        sendungen_zusammenfuehren()
         stand_setzen("mail_fehler", "")
     except (imaplib.IMAP4.error, OSError) as fehler:
         stand_setzen("mail_fehler", str(fehler) or fehler.__class__.__name__)
