@@ -137,7 +137,8 @@ CREATE TABLE IF NOT EXISTS sendung (
     angekommen TEXT,
     message_id TEXT,
     status     TEXT,
-    status_zeit TEXT
+    status_zeit TEXT,
+    titel_fest INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ix_sendung_mail ON sendung(message_id) WHERE message_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS sendung_mail (
@@ -228,6 +229,7 @@ def einrichten(conn):
         spalte_ergaenzen(conn, "veranstaltung", spalte, art)
     for spalte in ("status", "status_zeit"):
         spalte_ergaenzen(conn, "sendung", spalte, "TEXT")
+    spalte_ergaenzen(conn, "sendung", "titel_fest", "INTEGER NOT NULL DEFAULT 0")
     spalte_ergaenzen(conn, "ausflug", "gemerkt", "INTEGER NOT NULL DEFAULT 0")
     conn.executescript(SCHEMA)
     if neu:  # nur beim allerersten Start: Beispiel-Vorlagen
@@ -1202,7 +1204,7 @@ def sendung_aus_mail(msg):
         zeit = email.utils.parsedate_to_datetime(str(msg["date"])).astimezone(ZoneInfo("Europe/Berlin"))
     except (TypeError, ValueError):
         zeit = datetime.now(ZoneInfo("Europe/Berlin"))
-    return {"shop": name.strip(" \"'") or adresse.split("@")[-1] or "Unbekannt", "absender": adresse.lower(),
+    return {"shop": titel_aus(name.strip(" \"'") or adresse.split("@")[-1] or "Unbekannt", betreff), "absender": adresse.lower(),
             "betreff": betreff, "link": link, "nummer": nummer, "datum": zeit.date().isoformat(),
             "zeit": zeit.strftime("%Y-%m-%d %H:%M"), "status": status, "nummern": nummern,
             "message_id": str(msg["message-id"] or "").strip() or None}
@@ -1245,6 +1247,23 @@ def nachfolger_von(absender, betreff, nummer, vor_id=None):
             return None  # mehrdeutig
     offen = [a for a in alle if not a["angekommen"] and (nummer is None or a["nummer"] is None)]
     return offen[0] if len(offen) == 1 else None
+
+
+PAKETDIENST = re.compile(r"^\W*(dhl|dpd|hermes|gls|ups|fedex|deutsche post|post|go!|paket)\b", re.I)
+VERSENDER = [  # Wer verschickt? aus dem Betreff, z. B. bei Mails vom Paketdienst
+    re.compile(r"\bIhre?\s+(.{2,40}?)\s+Sendung\s+(ist|kommt|wird|wurde|liegt)", re.I),
+    re.compile(r"\b(?:Sendung|Paket|Lieferung)\s+von\s+(.{2,40}?)(?:\s+(?:ist|kommt|wird|wurde|liegt)\b|\s*[:–-]|$)", re.I),
+    re.compile(r"\bBestellung\s+\S+\s+von\s+(.{2,40}?)\s*:", re.I),
+]
+
+
+def titel_aus(shop, betreff):
+    """Überschrift einer Sendung: der Versender aus dem Betreff (z. B. 'Ihre BerryBase GmbH Sendung ist unterwegs'),
+    sonst der Absendername ohne Sonderzeichen. Selbst eingetragene Überschriften bleiben (titel_fest)."""
+    for muster in VERSENDER:
+        if (m := muster.search(betreff or "")) and not PAKETDIENST.match(m[1]):
+            return m[1].strip(" .,„“\"'")
+    return re.sub(r"[^\w\s.&,+'()-]", "", shop or "").strip() or shop or "Sendung"
 
 
 def sendung_finden(s):
@@ -1315,6 +1334,9 @@ def sendungen_zusammenfuehren():
     """Einträge, die aus einer Statusmail entstanden sind (z. B. 'In Zustellung: …'), in die passende ältere
     Sendung verschieben – räumt auch Doppelte auf, die vor dieser Zuordnung entstanden sind. Gibt die Anzahl zurück."""
     anzahl = 0
+    for t in db().execute("SELECT id, shop, betreff FROM sendung WHERE titel_fest = 0").fetchall():
+        if (neu := titel_aus(t["shop"], t["betreff"])) != t["shop"]:
+            db().execute("UPDATE sendung SET shop = ? WHERE id = ?", (neu, t["id"]))
     for b in db().execute("SELECT * FROM sendung WHERE message_id IS NOT NULL ORDER BY id DESC").fetchall():
         if status_aus(b["betreff"]) in (None, "Versendet"):
             continue
@@ -1339,6 +1361,9 @@ def zusammenlegen(b, ziel):
     status_uebernehmen(ziel, b["nummer"], b["status"], b["status_zeit"] or "")
     if b["angekommen"] and not ziel["angekommen"]:
         db().execute("UPDATE sendung SET angekommen = ? WHERE id = ?", (b["angekommen"], ziel["id"]))
+    if b["titel_fest"] and not ziel["titel_fest"] or \
+            not ziel["titel_fest"] and PAKETDIENST.match(ziel["shop"]) and not PAKETDIENST.match(b["shop"]):
+        db().execute("UPDATE sendung SET shop = ?, titel_fest = ? WHERE id = ?", (b["shop"], b["titel_fest"], ziel["id"]))
     if DIENSTLEISTER.search(b["link"] or "") and not DIENSTLEISTER.search(ziel["link"] or ""):
         db().execute("UPDATE sendung SET link = ? WHERE id = ?", (b["link"], ziel["id"]))
     db().execute("DELETE FROM sendung WHERE id = ?", (b["id"],))
@@ -1432,7 +1457,7 @@ def sendungen():
     if request.method == "POST":  # von Hand eintragen
         link = request.form.get("link", "").strip()
         if link.lower().startswith(("http://", "https://")):
-            db().execute("INSERT INTO sendung (shop, link, nummer, datum) VALUES (?, ?, ?, ?)",
+            db().execute("INSERT INTO sendung (shop, link, nummer, datum, titel_fest) VALUES (?, ?, ?, ?, 1)",
                          (request.form.get("shop", "").strip() or urlsplit(link).hostname or "Sendung", link,
                           nummer_aus_link(link), heute().isoformat()))
             db().commit()
@@ -1478,8 +1503,9 @@ def sendung(sid):
             db().execute("DELETE FROM sendung WHERE absender = ?", (s["absender"],))
         else:
             link = request.form.get("link", "").strip()
-            db().execute("UPDATE sendung SET shop = ?, link = ? WHERE id = ?",
-                         (request.form.get("shop", "").strip() or s["shop"],
+            titel = request.form.get("shop", "").strip() or s["shop"]
+            db().execute("UPDATE sendung SET shop = ?, titel_fest = ?, link = ? WHERE id = ?",
+                         (titel, 1 if titel != s["shop"] else s["titel_fest"],
                           link if link.lower().startswith(("http://", "https://")) else s["link"], sid))
         db().commit()
         return redirect(url_for("sendungen"))
@@ -2121,7 +2147,7 @@ document.getElementById("datum").addEventListener("change", e => {
 {% block inhalt %}
 <h1><a href="{{ url_for('sendungen') }}" style="color:inherit">‹ Sendungen</a></h1>
 <form class="karte" method="post">
-  <label for="shop" style="margin-top:0">Shop / Bezeichnung</label>
+  <label for="shop" style="margin-top:0">Überschrift{% if not s.titel_fest %} <span class="klein">(automatisch – einfach überschreiben)</span>{% endif %}</label>
   <input id="shop" name="shop" value="{{ s.shop }}" required>
   <label for="link">Tracking-Link</label>
   <input id="link" name="link" type="url" value="{{ s.link }}" required>
