@@ -1993,6 +1993,9 @@ def event_einplanen(eid):
     return redirect(url_for("veranstaltung", vid=cur.lastrowid))
 
 
+VORMERKEN = ("burg", "boerse", "street", "licht", "gaming", "fahrzeug", "tiere")  # dafür plant man auch länger im Voraus
+
+
 def events_wochenuebersicht():
     """Donnerstags (oder am Freitag nachgeholt) eine Nachricht: das Wochenende und neu entdeckte Termine zum Vormerken."""
     woche = "-".join(map(str, heute().isocalendar()[:2]))
@@ -2014,7 +2017,7 @@ def events_wochenuebersicht():
             teile.append(f"{name}:\n" + "\n".join(zeilen_) + mehr)
     seit = (heute() - timedelta(days=7)).isoformat()
     vormerken = [e for e in events_liste(sonntag + timedelta(days=1), heute() + timedelta(days=70))
-                 if e["datum"] > sonntag.isoformat() and e["entdeckt"] >= seit and e["kategorie"] in ("burg", "boerse")]
+                 if e["datum"] > sonntag.isoformat() and e["entdeckt"] >= seit and e["kategorie"] in VORMERKEN]
     if vormerken:
         teile.append("Neu zum Vormerken:\n" + "\n".join(
             f"– {date.fromisoformat(e['datum']):%d.%m.} {e['titel'][:70]}, {e['ort']}" for e in vormerken[:5]))

@@ -10,12 +10,12 @@ Findet er den Kalender einer Stadt nicht, hier die genaue Adresse eintragen: Nam
 import json
 import re
 from datetime import date, datetime, timedelta
-from urllib.parse import unquote, urljoin, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 import events as ev
 
 STAEDTE = dict(z.split("=", 1) for z in """
-Biebesheim=biebesheim-am-rhein.de
+Biebesheim=biebesheim-am-rhein.de/kalender/de/rhein/-/1/calendar_show
 Groß-Rohrheim=gross-rohrheim.de
 Stockstadt=stockstadt.de
 Biblis=buergerstiftung-biblis.de/events/
@@ -27,7 +27,7 @@ Pfungstadt=pfungstadt.de
 Einhausen=einhausen.de
 Seeheim-Jugenheim=seeheim-jugenheim.de
 Bensheim=bensheimerleben.de/events/
-Bürstadt=buerstadt.de
+Bürstadt=buerstadt.de/de/kultur-freizeit/veranstaltungen/veranstaltungskalender
 Griesheim=griesheim.de
 Lorsch=lorsch.de/de/veranstaltungen/uebersicht.php
 Heppenheim=heppenheim.de/heppenheim-erleben/kultur-events/veranstaltungskalender/
@@ -38,7 +38,7 @@ Modautal=modautal.de
 Büttelborn=buettelborn.de
 Lampertheim=lampertheim.de/de/veranstaltungen/
 Weiterstadt=weiterstadt.de
-Groß-Gerau=gross-gerau.de/Veranstaltungen-Sport/
+Groß-Gerau=gross-gerau.de/Veranstaltungen-Sport/Veranstaltungen/Veranstaltungskalender/Veranstaltungskalender/
 Trebur=trebur.de
 Ober-Ramstadt=ober-ramstadt.de
 Fischbachtal=fischbachtal.de
@@ -46,11 +46,11 @@ Nauheim=nauheim.de
 Lindenfels=lindenfels.de
 Roßdorf=rossdorf.de
 Fürth=gemeinde-fuerth.de
-Rimbach=rimbach-odw.de
+Rimbach=rimbach-odw.de/kultur-tourismus/veranstaltungskalender
 Erzhausen=erzhausen.de
 Groß-Bieberau=gross-bieberau.de
 Viernheim=viernheim.de
-Mörlenbach=moerlenbach.de
+Mörlenbach=moerlenbach.de/gemeinde-leben/freizeit-tourismus/veranstaltungskalender
 Reinheim=reinheim.de
 Reichelsheim=reichelsheim.de
 Ginsheim-Gustavsburg=gigu.de
@@ -67,7 +67,7 @@ Brensbach=brensbach.de
 Flörsheim=floersheim-main.de
 Raunheim=raunheim.de
 Dieburg=dieburg.de
-Gorxheimertal=gorxheimertal.de
+Gorxheimertal=gorxheimertal.de/freizeit-kultur-tourismus/veranstaltungskalender
 Grasellenbach=grasellenbach.de
 Hochheim=hochheim.de
 Otzberg=otzberg.de
@@ -88,24 +88,24 @@ Hofheim=hofheim.de
 Heusenstamm=heusenstamm.de
 Walluf=walluf.de
 Babenhausen=babenhausen.de
-Wiesbaden=wiesbaden.de/freizeit/veranstaltungskalender/veranstaltungssuche
+Wiesbaden=wiesbaden.de/freizeit/feste/
 Eltville=eltville.de
 Liederbach=gemeinde-liederbach.de
 Frankfurt=frankfurt.de
-Rodgau=rodgau.de
+Rodgau=rodgau.de/de/aktuelles/veranstaltungen/
 Schaafheim=schaafheim.de
 Sulzbach=sulzbach-taunus.de
 Kiedrich=kiedrich.de
 Kelkheim=kelkheim.de
 Bad Soden=bad-soden.de
-Offenbach=offenbach.de/buerger_innen/freizeit/veranstaltungen/kalender/index.php
+Offenbach=offenbach.de/buerger_innen/freizeit/veranstaltungen/kalender/index.php?form=eventSearch-1.form&sp%3Acategories%5B135803%5D%5B%5D=135819&sp%3Acategories%5B135803%5D%5B%5D=__last__&action=submit|offenbach.de/buerger_innen/freizeit/veranstaltungen/kalender/index.php?form=eventSearch-1.form&sp%3Acategories%5B135803%5D%5B%5D=135828&sp%3Acategories%5B135803%5D%5B%5D=__last__&action=submit|offenbach.de/buerger_innen/freizeit/veranstaltungen/kalender/index.php?form=eventSearch-1.form&sp%3Acategories%5B135803%5D%5B%5D=135810&sp%3Acategories%5B135803%5D%5B%5D=__last__&action=submit|offenbach.de/buerger_innen/freizeit/veranstaltungen/kalender/index.php?form=eventSearch-1.form&sp%3Acategories%5B135803%5D%5B%5D=135821&sp%3Acategories%5B135803%5D%5B%5D=__last__&action=submit
 Obertshausen=obertshausen.de
 Eschborn=eschborn.de
 Eppstein=eppstein.de
 Schwalbach=schwalbach.de
-Königstein=koenigstein.de
+Königstein=xn--knigstein-erleben-zzb.de/veranstaltungskalender/
 Mühlheim=muehlheim.de
-Mainhausen=mainhausen.de
+Mainhausen=mainhausen.de/rathaus-buergerservice/gemeindeprofil/veranstaltungen
 Kronberg=kronberg.de
 Seligenstadt=seligenstadt.de
 Niedernhausen=niedernhausen.de
@@ -115,7 +115,7 @@ Hemsbach=hemsbach.de
 Weinheim=weinheim.de/site/WeinheimRoot/VXC/2795837/loadData/loadData.json?action=pre&q=&q.z.von=&q.z.bis=&q.sammelbegrif.id=-1&zeitraum=&SORT=2&dateformat=XDATE&anz=300
 Mannheim=mannheim.de
 Heddesheim=heddesheim.de
-Hirschberg=hirschberg-bergstrasse.de
+Hirschberg=hirschberg-bergstrasse.de/freizeit/veranstaltungskalender
 Ladenburg=ladenburg.de
 Ilvesheim=ilvesheim.de
 Edingen-Neckarhausen=edingen-neckarhausen.de
@@ -125,13 +125,13 @@ Brühl=bruehl-baden.de
 Eppelheim=eppelheim.de
 Plankstadt=plankstadt.de
 Heidelberg=heidelberg.de
-Schwetzingen=schwetzingen.de
+Schwetzingen=schwetzingen.de/startseite/verwaltung/Veranstaltungskalender.html
 Ketsch=ketsch.de
 Oftersheim=oftersheim.de
 Leimen=leimen.de
 Sandhausen=sandhausen.de
-Hockenheim=hockenheim.de
-Großostheim=grossostheim.de
+Hockenheim=hockenheim.de/site/Hockenheim/VXC/179687/loadData/loadData.json?action=pre&q=&q.z.von=&q.z.bis=&q.kat.id=&q.sammelbegrif.id=-1&zeitraum=&HKAT=true&SORT=2&dateformat=XDATE&anz=300
+Großostheim=grossostheim.de/veranstaltungen.html
 Worms=worms-erleben.de/erleben/erleben-und-feiern/veranstaltungskalender/index.php
 Eich=vg-eich.de
 Oppenheim=stadt-oppenheim.de
@@ -140,7 +140,7 @@ Westhofen=vg-wonnegau.de
 Osthofen=osthofen.de
 Monsheim=vg-monsheim.de
 Bodenheim=vg-bodenheim.de
-Bobenheim-Roxheim=bobenheim-roxheim.de
+Bobenheim-Roxheim=bobenheim-roxheim.de/gemeinde_bobenheim_roxheim/B%C3%BCrgerservice/Veranstaltungskalender/2027/
 Frankenthal=frankenthal.de
 Alzey=alzey.de
 Nieder-Olm=vg-nieder-olm.de
@@ -155,20 +155,24 @@ Limburgerhof=limburgerhof.de
 Budenheim=budenheim.de
 Mutterstadt=mutterstadt.de
 Schifferstadt=schifferstadt.de
-Haßloch=hassloch.de
+Haßloch=hassloch.de/gv_hassloch/Tourismus/Feste%20&%20Veranstaltungen/
 Deidesheim=deidesheim.de
-Speyer=speyer.de
+Speyer=speyer.de/de/veranstaltungen/
 """.strip().splitlines())
 
 # Termine, die nur als Fließtext auf der Seite stehen (von Hand übernommen): Stadt -> (Titel, von, bis, Seite)
 FESTE = {"Groß-Rohrheim": [
     ("Maimarkt", date(2027, 5, 22), date(2027, 5, 23), "https://www.gross-rohrheim.de/freizeit-kultur/veranstaltungen/veranstaltungskalender/langfristige-termine"),
-    ("Kirchweih", date(2027, 8, 21), None, "https://www.gross-rohrheim.de/freizeit-kultur/veranstaltungen/kirchweih")]}
+    ("Kirchweih", date(2027, 8, 21), None, "https://www.gross-rohrheim.de/freizeit-kultur/veranstaltungen/kirchweih")],
+    "Frankfurt": [("Winterlichter im Palmengarten", date(2026, 12, 5), date(2027, 1, 10), "https://www.palmengarten.de")],
+    "Mannheim": [("Winterlichter im Luisenpark", date(2027, 1, 1), date(2027, 2, 14), "https://www.luisenpark.de/veranstaltungen/kalender"),
+                 ("AnimagiC (Anime-Convention)", date(2027, 7, 30), date(2027, 8, 1), "https://www.animagic.de")],
+    "Wiesbaden": [("Connichi (Anime-Convention)", date(2027, 9, 3), date(2027, 9, 5), "https://www.connichi.de")]}
 
 SEITEN = 6            # so viele Seiten eines Kalenders werden höchstens durchgeblättert
-MONATE = {"jan": 1, "feb": 2, "mär": 3, "mar": 3, "apr": 4, "mai": 5, "jun": 6, "jul": 7, "aug": 8, "sep": 9, "okt": 10,
+MONATE = {"jan": 1, "feb": 2, "mär": 3, "mar": 3, "mrz": 3, "apr": 4, "mai": 5, "jun": 6, "jul": 7, "aug": 8, "sep": 9, "okt": 10,
           "nov": 11, "dez": 12}
-_M = (r"(?:jan(?:uar)?|feb(?:ruar)?|märz?|mar|apr(?:il)?|mai|juni?|juli?|aug(?:ust)?|sept?(?:ember)?|okt(?:ober)?|nov(?:ember)?|"
+_M = (r"(?:jan(?:uar)?|feb(?:ruar)?|märz?|mrz|mar|apr(?:il)?|mai|juni?|juli?|aug(?:ust)?|sept?(?:ember)?|okt(?:ober)?|nov(?:ember)?|"
       r"dez(?:ember)?)(?![a-zäöü])\.?")
 _TAG = rf"\d{{1,2}}(?:\.\s{{0,9}}\d{{1,2}}\.|\.?\s{{0,30}}{_M})(?:\s{{0,9}}(?:20)?\d\d(?!\d|[:.]\d|\s?uhr))?"
 DATUM = re.compile(rf"(?<![\d.])({_TAG})|(?<!\d)(20\d\d-\d\d-\d\d)", re.I)
@@ -291,7 +295,11 @@ def kalender_finden(holen, name, start):
 
 def aus_ionas(holen, start, name, heute):
     basis = "{0.scheme}://{0.netloc}".format(urlsplit(start))
-    daten = json.loads(holen(f"{basis}/kalender/events.json?weekends=false&tagMode=ALL&start={heute}&end={heute.year + 1}-12-31"))
+    abfrage = f"kalender/events.json?weekends=false&tagMode=ALL&start={heute}&end={heute.year + 1}-12-31"
+    try:
+        daten = json.loads(holen(f"{basis}/{abfrage}"))
+    except (OSError, ValueError):  # mehrsprachige Seiten: /de/kalender/…
+        daten = json.loads(holen(f"{basis}/de/{abfrage}"))
     for e in daten:
         von, bis = ev.tag_aus_iso(e.get("start")), ev.tag_aus_iso(e.get("end"))
         if e.get("allDay") and bis:
@@ -312,6 +320,21 @@ def aus_tribe(holen, start, name, heute):
                    "" if e.get("all_day") else ev.zeit_text(ev.uhr_aus_iso(von), ev.uhr_aus_iso(bis)),
                    ", ".join(x for x in (ort.get("venue"), ort.get("address")) if x), e.get("url") or start)
         if nr >= int(d.get("total_pages") or 1):
+            break
+
+
+def aus_cross7(holen, html, seite, heute):
+    """Kalenderbaustein <c7-calendar-…> (Bergstraße/Odenwald): öffentliche Schnittstelle, Nummer der Stadt steht auf der Seite."""
+    nummer = re.search(r'data-c7-page="(\d+)"', html)[1]
+    for nr in range(1, 4):
+        d = json.loads(holen(f"https://api.cross-7.de/public/calendar/{nummer}/events?pageNumber={nr}&pageSize=200&from={heute}T00:00:00.000Z"))
+        for e in d.get("items") or []:
+            orte = [a for a in e.get("addresses") or [] if a.get("type") != "Veranstalter"]
+            ort = ", ".join(x for x in (orte[0].get("name"), orte[0].get("street")) if x) if orte else ""
+            uhr = [str(e.get(k) or "")[:5] for k in ("fromTime", "untilTime")]
+            yield (ev.sauber(e.get("name")), ev.tag_aus_iso(e.get("fromDate")), ev.tag_aus_iso(e.get("untilDate")),
+                   ev.zeit_text(*("" if u == "00:00" else u for u in uhr)), ort, seite)
+        if len(d.get("items") or []) < 200:
             break
 
 
@@ -348,11 +371,14 @@ def aus_schema(s, seite):
 
 
 def aus_json(text, seite):
-    """Weinheim: Liste mit titel, von, bis, location."""
-    for e in json.loads(text):
-        von, bis = (datetime.strptime(e[k], "%d.%m.%Y").date() if re.fullmatch(r"\d\d\.\d\d\.\d{4}", str(e.get(k))) else None for k in ("von", "bis"))
+    """Weinheim, Hockenheim: Liste mit titel, von, bis, location."""
+    zurueck = "https://www.hockenheim.de/startseite/leben/veranstaltungen.html" if "hockenheim" in seite \
+        else "https://www.weinheim.de/veranstaltungskalender.html"
+    for e in json.loads(text, strict=False):
+        von, bis = (datetime.strptime(m[0], "%d.%m.%Y").date() if (m := re.search(r"\d\d\.\d\d\.\d{4}", str(e.get(k)))) else None
+                    for k in ("von", "bis"))
         ort = ", ".join(x for x in (e.get("location"), f"{e.get('location_strasse') or ''} {e.get('location_hausnr') or ''}".strip()) if x)
-        yield ev.text_aus(ev.suppe(e.get("titel") or "")), von, bis, "", ort, "https://www.weinheim.de/veranstaltungskalender.html"
+        yield ev.text_aus(ev.suppe(e.get("titel") or "")), von, bis, "", ort, zurueck
 
 
 def titel_von(k):
@@ -368,6 +394,8 @@ def titel_von(k):
 def aus_liste(s, seite, heute):
     """Allgemeiner Weg: Titel (Link oder Überschrift), der nach einem passenden Fest klingt, plus das Datum daneben."""
     for x in s(["script", "style", "nav", "header", "footer", "form", "select", "noscript", "svg"]):
+        if x.decomposed or x.name == "header" and (x.find_parent(["article", "li"]) or "teaser" in " ".join(x.get("class") or []).lower()):
+            continue  # Kopf einer einzelnen Karte, nicht der Seite
         x.decompose()
     for t in s.find_all("time"):  # <time datetime="2026-12-24 15:00"> ist genauer als der Text
         if (m := re.match(r"20\d\d-\d\d-\d\d", t.get("datetime") or "")) and not DATUM.search(t.get_text(" ")):
@@ -377,10 +405,19 @@ def aus_liste(s, seite, heute):
             if len(x.get_text()) < 900 or "em-cal" in " ".join(x.get("class") or []):
                 x.decompose()  # Monatsblatt neben der Liste
     gesehen, kaesten, spaeter = set(), 0, []
+    for z in s.find_all("tr"):  # einfache Tabelle: Datum | Titel
+        zellen = [ev.text_aus(x) for x in z.find_all(["td", "th"])]
+        if len(zellen) == 2 and len(zellen[0]) < 45 and not z.find(["a", "strong", "h3", "h4"]) and brauchbar(zellen[1]) and ev.einordnen(zellen[1]):
+            von, bis = zeitraum_lesen(zellen[0], heute)
+            if von and heute <= (bis or von) and von <= heute + timedelta(days=550):
+                gesehen.add((ev.worte(zellen[1]), von))
+                yield zellen[1], von, bis, "", "", seite
     for k in s.find_all(["a", "h2", "h3", "h4", "h5", "strong"]):
         roh = ev.text_aus(k)
         if not 4 <= len(roh) <= 260:
             continue
+        if k.name != "a" and (innen := k.find("a")) and brauchbar(titel_von(innen)):
+            continue  # der Link darin kommt selbst noch dran, ohne Beiwerk der Überschrift
         titel = titel_von(k)
         if not brauchbar(titel) or not ev.einordnen(titel):
             continue
@@ -427,6 +464,13 @@ def aus_liste(s, seite, heute):
 def naechste_seiten(s, seite):
     """Blättern: Links mit 2, 3, … oder 'weiter', die auf denselben Pfad zeigen."""
     pfad = urlsplit(seite).path.rstrip("/")
+    for x in s.select("[data-sp-pagination]"):  # Sitepark: die Seitenzahl steckt in einer Angabe, nicht in Links
+        try:
+            d = json.loads(x["data-sp-pagination"])
+            for nr in range(2, min(int(d["max"]), SEITEN) + 1):
+                yield f"{seite}{'&' if '?' in seite else '?'}{quote(d['pageParameterName'], safe='')}={nr}"
+        except (ValueError, KeyError, TypeError):
+            pass
     for a in s.find_all("a", href=True):
         t = ev.text_aus(a) or a.get("title") or a.get("aria-label") or ""
         if re.fullmatch(r"\d{1,2}|(nächste|weiter|vor|next)\b.{0,12}|[»›>]+", t.strip(), re.I) or "next" in (a.get("rel") or []):
@@ -441,14 +485,19 @@ def stadt_lesen(name, adresse, heute, bekannt=None):
     """-> (Termine, Angaben). bekannt = beim letzten Mal gefundene Kalenderseite, spart die Suche."""
     holen = ev.Holer()
     adresse, *weitere = adresse.replace("{tag}", heute.strftime("%d-%m-%Y")).split("|")
-    start = "https://" + ("" if adresse.startswith("www.") or adresse.count(".") > 1 else "www.") + adresse
+    start = "https://" + ("" if adresse.startswith("www.") or adresse.split("/")[0].count(".") > 1 else "www.") + adresse
     angaben = {"seite": "", "weg": "", "eintraege": 0}
     try:
         html, kandidaten = kalender_finden(holen, name, start)
     except OSError:
         start = "https://" + adresse
-        html, kandidaten = kalender_finden(holen, name, start)
-    if urlsplit(start).path.strip("/"):
+        try:
+            html, kandidaten = kalender_finden(holen, name, start)
+        except OSError as f:
+            if name not in FESTE:
+                raise
+            html, kandidaten, angaben["fehler"] = "", [], str(f)[:120]
+    if html and urlsplit(start).path.strip("/"):
         kandidaten = [start] + ["https://www." + w for w in weitere]
     elif bekannt:
         kandidaten = [bekannt] + [k for k in kandidaten if k != bekannt][:1]
@@ -467,7 +516,7 @@ def stadt_lesen(name, adresse, heute, bekannt=None):
         versuch("ionas", lambda: list(aus_ionas(holen, start, name, heute)), start)
     if not roh and "wp-content" in html and "tribe" in html:
         versuch("WordPress", lambda: list(aus_tribe(holen, start, name, heute)), start)
-    fehler = ""
+    fehler = angaben.get("fehler", "")
     for seite in kandidaten if not roh else []:
         try:
             html = holen(seite)
@@ -483,6 +532,8 @@ def stadt_lesen(name, adresse, heute, bekannt=None):
             versuch("ionas", lambda: list(aus_ionas(holen, seite, name, heute)), seite)
         if not roh and "tribe-events" in html:
             versuch("WordPress", lambda: list(aus_tribe(holen, seite, name, heute)), seite)
+        if "<c7-calendar" in html:
+            versuch("cross-7", lambda: list(aus_cross7(holen, html, seite, heute)), seite)
         versuch("schema.org", lambda: list(aus_schema(s, seite)), seite)
         if not roh:
             dateien = {urljoin(seite, a["href"].replace("webcal://", "https://")) for a in s.find_all("a", href=True)
