@@ -3191,6 +3191,11 @@ def taeglich():
 # Datenbank anlegen bzw. ergänzen – erst hier, wenn alle Konstanten bekannt sind
 with app.app_context():
     einrichten(db())
+    # Termine aus Arten, die es nicht mehr gibt (z. B. Fastnacht); schon eingeplante bleiben unter „Feste & Märkte“
+    arten = f"({', '.join('?' * len(quellen.KATEGORIEN))})"
+    db().execute(f"DELETE FROM event WHERE veranstaltung_id IS NULL AND kategorie NOT IN {arten}", tuple(quellen.KATEGORIEN))
+    db().execute(f"UPDATE event SET kategorie = 'feste' WHERE kategorie NOT IN {arten}", tuple(quellen.KATEGORIEN))
+    db().commit()
 
 
 if __name__ == "__main__":
