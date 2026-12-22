@@ -11,6 +11,7 @@
 # Erneut ausführen:   bash /opt/todo/deploy/install.sh   (Domain wird aus /etc/todo.env gelesen)
 # Passwort ändern:    bash /opt/todo/deploy/install.sh --passwort
 # Postfach für die Sendungen einrichten/ändern:   bash /opt/todo/deploy/install.sh --mail
+# Claude-Durchsicht der Events einrichten (API-Schlüssel):   bash /opt/todo/deploy/install.sh --ki
 #
 # Danach holt sich der Server neue Versionen von GitHub automatisch (alle 5 Minuten).
 # Daten, Passwort und Zertifikat bleiben bei jedem Lauf erhalten.
@@ -61,6 +62,33 @@ if [ "${1:-}" = "--passwort" ]; then
     printf 'TODO_PASSWORT=%s\n%s\n' "$PW" "$REST" > "$ENVFILE"
     systemctl restart todo
     echo "Passwort geändert (gilt für neue Anmeldungen, angemeldete Geräte bleiben angemeldet)."
+    exit 0
+fi
+
+if [ "${1:-}" = "--ki" ]; then
+    [ "$(id -u)" -eq 0 ] || { echo "Bitte als root bzw. mit sudo ausführen."; exit 1; }
+    [ -f "$ENVFILE" ] || { echo "$ENVFILE fehlt – erst installieren."; exit 1; }
+    KEY=""
+    VEREIN="$(sed -n "s/^ANTHROPIC_API_KEY=//p" /etc/verein.env 2>/dev/null | tail -1 | tr -d "\"'" || true)"
+    if [ -n "$VEREIN" ]; then
+        read -rp "Schlüssel der Vereinsapp mitbenutzen? (j/n): " ANTWORT </dev/tty
+        case "$ANTWORT" in [jJ]*) KEY="$VEREIN" ;; esac
+    fi
+    if [ -z "$KEY" ]; then
+        read -rsp "Claude-API-Schlüssel einfügen (Eingabe bleibt unsichtbar): " KEY </dev/tty; echo
+    fi
+    [[ "$KEY" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "Das sieht nicht wie ein Schlüssel aus, nichts geändert."; exit 1; }
+    REST="$(grep -v '^ANTHROPIC_API_KEY=' "$ENVFILE")"
+    printf '%s\nANTHROPIC_API_KEY=%s\n' "$REST" "$KEY" > "$ENVFILE"
+    systemctl restart todo
+    echo "Gespeichert. Erste Durchsicht läuft, das dauert ein paar Minuten …"
+    if systemd-run --wait --quiet --pipe -p User=todo -p Group=todo -p EnvironmentFile="$ENVFILE" \
+            -p WorkingDirectory=/opt/todo /opt/todo/venv/bin/python todo.py ki; then
+        echo "Klappt – ab jetzt läuft sie nach jedem Abruf mit."
+    else
+        echo "!! Hat nicht geklappt, die Meldung steht oben. Die Stichwörter gelten weiter."
+        exit 1
+    fi
     exit 0
 fi
 

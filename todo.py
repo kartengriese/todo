@@ -17,6 +17,7 @@ Umgebungsvariablen:
   BASE_URL       Adresse der App, z. B. https://todo.kartengriese.de (für den Link in der Nachricht)
   NTFY_THEMA     ntfy-Thema für die Erinnerungen (ohne Thema keine Nachrichten)
   NTFY_SERVER    ntfy-Server (Standard: https://ntfy.sh)
+  ANTHROPIC_API_KEY  Claude-API für die Durchsicht neuer Events (ohne = nur Stichwörter, siehe ki.py)
   MAIL_USER      Postfach für die Sendungen, z. B. name@domain.de (ohne = kein Mailabruf)
   MAIL_PASSWORT  Passwort des Postfachs
   MAIL_SERVER    IMAP-Server (Standard: imap.goneo.de, Port 993)
@@ -49,6 +50,7 @@ from jinja2 import DictLoader
 from markupsafe import Markup, escape
 
 import events as quellen
+import ki
 import staedte
 
 app = Flask(__name__)
@@ -216,6 +218,16 @@ CREATE TABLE IF NOT EXISTS event (
     UNIQUE (quelle, schluessel)
 );
 CREATE INDEX IF NOT EXISTS ix_event ON event(datum);
+CREATE TABLE IF NOT EXISTS event_urteil (  -- je Titel und Ort: passt es? hand = selbst entschieden, sonst von der KI
+    titel      TEXT NOT NULL,
+    ort        TEXT NOT NULL,
+    passt      INTEGER NOT NULL,
+    hand       INTEGER NOT NULL DEFAULT 0,
+    art        TEXT NOT NULL DEFAULT '',
+    grund      TEXT NOT NULL DEFAULT '',
+    wann       TEXT NOT NULL,
+    PRIMARY KEY (titel, ort)
+);
 CREATE TABLE IF NOT EXISTS event_seite (url TEXT PRIMARY KEY, geholt TEXT NOT NULL, daten TEXT NOT NULL);
 """
 
@@ -263,6 +275,9 @@ def einrichten(conn):
     spalte_ergaenzen(conn, "event", "erinnert", "TEXT")
     spalte_ergaenzen(conn, "ausflug", "gemerkt", "INTEGER NOT NULL DEFAULT 0")
     conn.executescript(SCHEMA)
+    conn.execute("INSERT OR IGNORE INTO event_urteil (titel, ort, passt, hand, wann)"  # vor der Tabelle ausgeblendet
+                 " SELECT DISTINCT titel, ort, 0, 1, entdeckt FROM event WHERE aus = 1")
+    conn.commit()
     if neu:  # nur beim allerersten Start: Beispiel-Vorlagen
         conn.executemany("INSERT INTO vorlage (name, punkte) VALUES (?, ?)", [
             ("Feier / Einladung", "Zu- oder Absage\nUnterkunft\nGeschenk\nAnfahrt"),
@@ -1877,6 +1892,7 @@ def events_holen():
             stand_setzen("events_status", json.dumps({**events_status(), name: eintrag}, ensure_ascii=False))
             db().commit()
         staedte_holen()
+        events_urteile_anwenden()
         stand_setzen("events_abruf", heute().isoformat())
         db().execute("DELETE FROM event WHERE COALESCE(bis, datum) < ?", ((heute() - timedelta(days=7)).isoformat(),))
         db().execute("DELETE FROM event_seite WHERE geholt < ?", ((heute() - timedelta(days=60)).isoformat(),))
@@ -1915,6 +1931,68 @@ def staedte_holen():
     print(f"Städte: {sum(1 for a in stand.values() if not a.get('fehler'))} von {len(stand)} gelesen")
 
 
+def events_ki(alle_neu=False):
+    """Neue Titel von Claude Haiku durchsehen lassen (ki.py), jeden nur einmal. Eigene Entscheidungen gehen immer vor."""
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        return "kein Schlüssel hinterlegt"
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    offen = [dict(e) for e in db().execute(
+        "SELECT titel, ort, zeit, kategorie FROM event e WHERE COALESCE(bis, datum) >= ? AND gemerkt = 0 AND veranstaltung_id IS NULL"
+        " AND NOT EXISTS (SELECT 1 FROM event_urteil u WHERE u.titel = e.titel AND u.ort = e.ort AND (u.hand = 1 OR ? = 0))"
+        " GROUP BY titel, ort ORDER BY MIN(datum)", (heute().isoformat(), int(alle_neu)))]
+    if not offen:
+        return "nichts Neues"
+
+    def titel(sql):
+        return [r["titel"] for r in db().execute(sql)]
+    beispiele = {
+        "Das hat die Familie selbst ausgeblendet; Ähnliches passt nicht:":
+            titel("SELECT titel FROM event_urteil WHERE hand = 1 AND passt = 0 ORDER BY wann DESC LIMIT 60"),
+        "Das hat die Familie gemerkt, eingeplant oder zurückgeholt; Ähnliches passt:":
+            titel("SELECT titel FROM event_urteil WHERE hand = 1 AND passt = 1 ORDER BY wann DESC LIMIT 60")}
+    fehler, geprueft, raus = "", 0, 0
+    with ThreadPoolExecutor(4) as gleichzeitig:
+        auftraege = [gleichzeitig.submit(ki.pruefen, offen[i:i + ki.PAKET], quellen.KATEGORIEN, beispiele)
+                     for i in range(0, len(offen), ki.PAKET)]
+        for a in as_completed(auftraege):
+            try:
+                urteile = a.result()
+            except Exception as f:  # der Rest wird trotzdem gespeichert, das Fehlende kommt beim nächsten Lauf dran
+                fehler = f"{type(f).__name__}: {f}"
+                continue
+            for t, passt, art, grund in urteile:
+                db().execute("INSERT INTO event_urteil (titel, ort, passt, art, grund, wann) VALUES (?, ?, ?, ?, ?, ?)"
+                             " ON CONFLICT(titel, ort) DO UPDATE SET passt = excluded.passt, art = excluded.art,"
+                             " grund = excluded.grund, wann = excluded.wann WHERE event_urteil.hand = 0",
+                             (t["titel"], t["ort"], int(passt), art, grund, heute().isoformat()))
+                geprueft, raus = geprueft + 1, raus + (not passt)
+            db().commit()
+    events_urteile_anwenden()
+    stand_setzen("events_ki", json.dumps({"wann": datetime.now(ZoneInfo("Europe/Berlin")).strftime("%Y-%m-%d %H:%M"),
+                                          "geprueft": geprueft, "raus": raus, "fehler": fehler[:300]}, ensure_ascii=False))
+    db().commit()
+    if fehler:
+        raise RuntimeError(fehler)
+    return f"{geprueft} Titel geprüft, {raus} aussortiert"
+
+
+def events_urteile_anwenden():
+    """Nach jedem Abruf: Ausgeblendetes gilt auch für neue Tage desselben Termins, und die Art kommt von der KI."""
+    db().execute("UPDATE event SET aus = 1 WHERE aus = 0 AND gemerkt = 0 AND veranstaltung_id IS NULL AND EXISTS (SELECT 1 FROM"
+                 " event_urteil u WHERE u.titel = event.titel AND u.ort = event.ort AND u.hand = 1 AND u.passt = 0)")
+    db().execute("UPDATE event SET kategorie = (SELECT art FROM event_urteil u WHERE u.titel = event.titel AND u.ort = event.ort)"
+                 " WHERE EXISTS (SELECT 1 FROM event_urteil u WHERE u.titel = event.titel AND u.ort = event.ort AND u.passt = 1"
+                 f" AND u.art IN ({', '.join('?' * len(quellen.KATEGORIEN))}))", tuple(quellen.KATEGORIEN))
+    db().commit()
+
+
+def urteil_setzen(e, passt):
+    """Eigene Entscheidung zu einem Titel festhalten; sie gilt auf Dauer und dient der KI als Beispiel."""
+    db().execute("INSERT INTO event_urteil (titel, ort, passt, hand, wann) VALUES (?, ?, ?, 1, ?) ON CONFLICT(titel, ort)"
+                 " DO UPDATE SET passt = excluded.passt, hand = 1, grund = '', wann = excluded.wann",
+                 (e["titel"], e["ort"], int(passt), heute().isoformat()))
+
+
 def dauerlaeufer(e):
     return bool(e["bis"]) and (date.fromisoformat(e["bis"]) - date.fromisoformat(e["datum"])).days >= DAUERLAEUFER
 
@@ -1925,10 +2003,15 @@ def wochenende():
     return freitag, freitag + timedelta(days=2)
 
 
+# von der KI aussortiert – Gemerktes und Eingeplantes bleibt immer stehen
+KI_RAUS = ("(gemerkt = 0 AND veranstaltung_id IS NULL AND EXISTS (SELECT 1 FROM event_urteil u WHERE u.titel = event.titel"
+           " AND u.ort = event.ort AND u.hand = 0 AND u.passt = 0))")
+
+
 def events_liste(von, bis=None, kategorie="", minuten=0):
     """Nicht ausgeblendete Events, die den Zeitraum berühren."""
     return db().execute(
-        "SELECT * FROM event WHERE aus = 0 AND COALESCE(bis, datum) >= ? AND datum <= ? AND kategorie LIKE ? AND minuten <= ?"
+        f"SELECT * FROM event WHERE aus = 0 AND NOT {KI_RAUS} AND COALESCE(bis, datum) >= ? AND datum <= ? AND kategorie LIKE ? AND minuten <= ?"
         " ORDER BY datum, minuten, titel",
         (von.isoformat(), bis.isoformat() if bis else "9999", kategorie or "%", minuten or 999)).fetchall()
 
@@ -2097,6 +2180,9 @@ def events():
                            wetter_tage=wetter(), kalender=kalender_adresse(), tage=sorted(tage.items()),
                            lange=[e for e in alle if dauerlaeufer(e)], anzahl=len(alle), kurze=len(kurze),
                            gemerkt=[e for e in events_liste(heute()) if e["gemerkt"]],
+                           ki=json.loads(stand_lesen("events_ki") or "{}"), aussortiert=db().execute(
+                               f"SELECT COUNT(DISTINCT titel || ort) FROM event WHERE (aus = 1 OR {KI_RAUS}) AND COALESCE(bis, datum) >= ?",
+                               (heute().isoformat(),)).fetchone()[0],
                            status=status, fehler=[n for n, s in status.items() if s.get("fehler")],
                            zuletzt=max((s["wann"] for s in status.values()), default=""), laeuft=events_laeuft())
 
@@ -2108,6 +2194,18 @@ def events_staedte():
     zeilen_ = sorted(((n, stand.get(n, {}), zahl.get(f"Stadt {n}", 0)) for n in staedte.STAEDTE),
                      key=lambda z: (bool(z[1].get("fehler")), z[0]))
     return render_template("events_staedte.html", zeilen=zeilen_, gut=sum(1 for z in zeilen_ if z[1] and not z[1].get("fehler")))
+
+
+@app.route("/events/aussortiert")
+def events_aussortiert():
+    """Was die KI aussortiert oder man selbst ausgeblendet hat, je Titel und Ort einmal."""
+    zeilen_ = db().execute(
+        "SELECT e.id, e.titel, e.ort, e.kategorie, e.minuten, MIN(e.datum) AS datum, NULL AS bis, COUNT(*) AS tage, u.hand, u.grund"
+        " FROM event e JOIN event_urteil u ON u.titel = e.titel AND u.ort = e.ort WHERE u.passt = 0 AND e.gemerkt = 0"
+        " AND e.veranstaltung_id IS NULL AND COALESCE(e.bis, e.datum) >= ? GROUP BY e.titel, e.ort ORDER BY MIN(e.datum), e.titel",
+        (heute().isoformat(),)).fetchall()
+    return render_template("events_aussortiert.html", ki=[z for z in zeilen_ if not z["hand"]], hand=[z for z in zeilen_ if z["hand"]],
+                           stand=json.loads(stand_lesen("events_ki") or "{}"), aktiv=bool(os.environ.get("ANTHROPIC_API_KEY")))
 
 
 @app.route("/events/abrufen", methods=["POST"])
@@ -2125,7 +2223,7 @@ def event(eid):
     e = event_oder_404(eid)
     vorlagen = db().execute("SELECT * FROM vorlage ORDER BY name").fetchall()
     zurueck_ = url_for("events") + ("?" + session["events_filter"] if session.get("events_filter") else "")
-    return render_template("event.html", e=e, zurueck_=zurueck_, vorlagen=vorlagen, tipps=ausflug_tipps(e), wetter_tage=wetter(), wo=quellen.drinnen(e),
+    return render_template("event.html", e=e, zurueck_=zurueck_, vorlagen=vorlagen, tipps=ausflug_tipps(e), ki_raus=ki_urteil(e), wetter_tage=wetter(), wo=quellen.drinnen(e),
                            tag_vorschlag=max(e["datum"], heute().isoformat()))
 
 
@@ -2133,17 +2231,27 @@ def event(eid):
 def event_merken(eid):
     e = event_oder_404(eid)
     db().execute("UPDATE event SET gemerkt = ? WHERE id = ?", (0 if e["gemerkt"] else 1, eid))
+    if not e["gemerkt"]:
+        urteil_setzen(e, True)
     db().commit()
     return zurueck_zu(url_for("event", eid=eid))
 
 
+def ki_urteil(e):
+    """Grund, falls die KI den Termin aussortiert hat, sonst None."""
+    return db().execute(f"SELECT u.grund FROM event JOIN event_urteil u ON u.titel = event.titel AND u.ort = event.ort"
+                        f" WHERE event.id = ? AND {KI_RAUS}", (e["id"],)).fetchone()
+
+
 @app.route("/e/<int:eid>/aus", methods=["POST"])
 def event_aus(eid):
-    """Ausblenden – gilt für alle Termine mit demselben Titel am selben Ort."""
+    """Ausblenden oder zurückholen – gilt für alle Termine mit demselben Titel am selben Ort, auch für künftige."""
     e = event_oder_404(eid)
-    db().execute("UPDATE event SET aus = ?, gemerkt = 0 WHERE titel = ? AND ort = ?", (0 if e["aus"] else 1, e["titel"], e["ort"]))
+    zeigen = bool(e["aus"] or ki_urteil(e))
+    db().execute("UPDATE event SET aus = ?, gemerkt = 0 WHERE titel = ? AND ort = ?", (0 if zeigen else 1, e["titel"], e["ort"]))
+    urteil_setzen(e, zeigen)
     db().commit()
-    return zurueck_zu(url_for("events") + "?" + session.get("events_filter", "")) if not e["aus"] else redirect(url_for("event", eid=eid))
+    return zurueck_zu(url_for("event", eid=eid) if zeigen else url_for("events") + "?" + session.get("events_filter", ""))
 
 
 @app.route("/e/<int:eid>/einplanen", methods=["POST"])
@@ -2158,6 +2266,7 @@ def event_einplanen(eid):
                        (e["titel"], notiz_, heute().isoformat(), tag_))
     punkte_anlegen(cur.lastrowid, vorlage_punkte(request.form.get("vorlage", type=int)))
     db().execute("UPDATE event SET veranstaltung_id = ? WHERE id = ?", (cur.lastrowid, eid))
+    urteil_setzen(e, True)
     db().commit()
     return redirect(url_for("veranstaltung", vid=cur.lastrowid))
 
@@ -2926,6 +3035,8 @@ document.getElementById("datum").addEventListener("change", e => {
   <p class="klein" style="margin:.5rem 0 0">{{ anzahl }} {{ 'Termin' if anzahl == 1 else 'Termine' }}
     {%- if kurze %} · {{ kurze }} {{ 'mit' if f.kurz else 'ausgeblendet:' }} höchstens 3 Std. bei über 30 Min. Fahrt · <a href="{{ filter_url(kurz=not f.kurz) }}">{{ 'ausblenden' if f.kurz else 'anzeigen' }}</a>{% endif %}</p>
   {% if laeuft %}<p class="klein" style="margin-top:.5rem">Der erste Abruf dauert etwa 15 Minuten, danach geht es schneller. Seite später neu laden.</p>{% endif %}
+  {% if aussortiert %}<p class="klein" style="margin:.3rem 0 0"><a href="{{ url_for('events_aussortiert') }}">{{ aussortiert }} aussortiert – ansehen</a></p>{% endif %}
+  {% if ki.fehler %}<p class="dringend">KI-Durchsicht zuletzt unvollständig ({{ ki.wann|kurzzeit }}), die Stichwörter gelten weiter.</p>{% endif %}
   {% if fehler %}<p class="dringend">Zuletzt nicht lesbar: {{ fehler|join(', ') }} – die bisherigen Termine bleiben stehen.</p>{% endif %}
 </div>
 
@@ -2963,6 +3074,23 @@ document.getElementById("datum").addEventListener("change", e => {
 <p class="klein">Fahrzeiten ab Gernsheim ohne Stau. Wird donnerstags um 8 Uhr aktualisiert, danach kommt die Wochenübersicht. Vor dem Losfahren kurz beim Veranstalter prüfen.</p>
 {% endblock %}""",
 
+"events_aussortiert.html": """{% extends "base.html" %}
+{% block titel %}Aussortiert{% endblock %}
+{% macro liste(zeilen) %}<ul class="liste">{% for e in zeilen %}
+  <li><a class="text" href="{{ url_for('event', eid=e.id) }}"><span class="t">{{ e.titel }}</span>
+    <span class="klein">{% if e.grund %}{{ e.grund }} · {% endif %}{{ e.datum|tag }}{% if e.tage > 1 %} und {{ e.tage - 1 }} weitere{% endif %} · {{ e.ort }} · {{ e.minuten }} Min.</span></a>
+    <form method="post" action="{{ url_for('event_aus', eid=e.id) }}" style="margin:0;flex:none"><input type="hidden" name="zurueck" value="{{ request.path }}"><button class="mini zweit">Zurückholen</button></form></li>
+{% endfor %}</ul>{% endmacro %}
+{% block inhalt %}
+<h1><a href="{{ url_for('events') }}" style="color:inherit">‹ Events</a></h1>
+<div class="karte"><h2>Von der KI aussortiert</h2>
+  <p class="klein">{% if not aktiv %}Noch nicht eingerichtet, es gelten nur die Stichwörter.{% else %}Neue Titel sieht Claude Haiku einmal durch. Was du zurückholst, ausblendest oder merkst, dient beim nächsten Mal als Beispiel.{% endif %}
+  {% if stand.wann %}Zuletzt {{ stand.wann|kurzzeit }}: {{ stand.geprueft }} geprüft, {{ stand.raus }} aussortiert.{% endif %}</p>
+  {% if stand.fehler %}<p class="dringend">{{ stand.fehler }}</p>{% endif %}
+  {% if ki %}{{ liste(ki) }}{% else %}<p class="leer">Nichts aussortiert.</p>{% endif %}</div>
+{% if hand %}<div class="karte"><h2>Von dir ausgeblendet</h2>{{ liste(hand) }}</div>{% endif %}
+{% endblock %}""",
+
 "events_staedte.html": """{% extends "base.html" %}
 {% block titel %}Stadtkalender{% endblock %}
 {% block inhalt %}
@@ -2990,6 +3118,7 @@ document.getElementById("datum").addEventListener("change", e => {
   {% if e.datum in wetter_tage %}<p>Wetter: {{ wetter_tage[e.datum] }}</p>{% endif %}
   {% if e.text %}<p class="notiz">{{ e.text }}{{ ' …' if e.text|length == 600 }}</p>{% endif %}
   <p class="klein">Quelle: {{ e.quelle }}</p>
+  {% if ki_raus %}<p class="klein">Von der KI aussortiert{% if ki_raus.grund %}: {{ ki_raus.grund }}{% endif %}</p>{% endif %}
   <div class="aktionen" style="margin-top:.7rem">
     {% if e.link %}<a class="knopf" href="{{ e.link }}" target="_blank" rel="noopener noreferrer">Zur Seite</a>{% endif %}
     <a class="knopf zweit" href="https://www.google.com/maps/dir/?api=1&destination={{ (e.adresse ~ ', ' ~ e.plz ~ ' ' ~ e.ort)|urlencode }}" target="_blank" rel="noopener noreferrer">Route</a>
@@ -3019,7 +3148,7 @@ document.getElementById("datum").addEventListener("change", e => {
 
 <div class="aktionen">
   <form method="post" action="{{ url_for('event_merken', eid=e.id) }}"><button class="zweit">{{ 'Nicht mehr merken' if e.gemerkt else 'Merken' }}</button></form>
-  <form method="post" action="{{ url_for('event_aus', eid=e.id) }}"><button class="warn">{{ 'Wieder anzeigen' if e.aus else 'Ausblenden' }}</button></form>
+  <form method="post" action="{{ url_for('event_aus', eid=e.id) }}"><button class="{{ 'zweit' if e.aus or ki_raus else 'warn' }}">{{ 'Zurückholen' if e.aus or ki_raus else 'Ausblenden' }}</button></form>
 </div>
 {% endblock %}""",
 
@@ -3176,7 +3305,7 @@ def taeglich():
     fehler = []
     for name, schritt in (("Folgetermine", reihen_fortsetzen), ("Erinnerungen", erinnern), ("Event-Erinnerungen", events_erinnern),
                           ("Event-Abruf", lambda: events_holen() if events_faellig() else "nicht fällig"),
-                          ("Wochenübersicht", events_wochenuebersicht)):
+                          ("KI-Durchsicht", events_ki), ("Wochenübersicht", events_wochenuebersicht)):
         try:
             print(f"{name}: {schritt()}")
         except Exception as f:
@@ -3206,6 +3335,10 @@ if __name__ == "__main__":
     elif befehl == "events":
         with app.app_context():
             events_holen()
+            print(f"KI-Durchsicht: {events_ki()}")
+    elif befehl == "ki":  # „ki alles“ prüft auch schon Beurteiltes neu
+        with app.app_context():
+            print(events_ki(sys.argv[2:] == ["alles"]))
     elif befehl == "mails":
         with app.app_context():
             print(f"{mails_abrufen()} neue Sendung(en).")
