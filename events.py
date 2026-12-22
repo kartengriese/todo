@@ -207,6 +207,7 @@ _NIE = re.compile(r"wochenmarkt|abgesagt|verlegt:|vorverkauf|tribute|jugendtreff
                   r"(h-moll|kfd|heilige|hl\.|latein\w*|krönungs|abend)[- ]?messe|kommunion|kreuzweg|segnung|segen\b|hochamt|\w*kurse?\b|kursstart|schnupperstart|"
                   r"ausschuss|kindergartenbeitr|kindergärten$|tagespflege|ehrungsabend|familienabende? d|kinderturnen|fastnachtsturnen|stammtisch|"
                   r"lokale agenda|trauer|sportfest|meisterschaft|rundgespräch|weihnachtsfeier\b|sammel-?aktion|tagesfahrt|"
+                  r"treffen der nabu|imkerverein .*e\. ?v\.|jahresabschluss|christbaum-? ?aktion|begleiter \w+$|aus(ge)?bucht|teilnahme am|heringsessen|showtanz|bierprobe|die fledermaus|"
                   r"kerweverein \w+$|versammlung|babymassage|krabbelgruppe|spielkreis", re.I)
 _KULTUR = re.compile(r"konzert|gospel|chormusik|chorfestival|instrumentalmusik|adventsmusik|weihnachtsblasen|livemusik|kabarett|comedy|lesung|vortrag|weinprobe|verkostung|tasting|vernissage|führung|"
                      r"rundgang|spaziergang|stadtrundfahrt|ausstellung|sinfonie|orchester|oratorium|big[- ]band|party\b|"
@@ -239,6 +240,8 @@ _SAISON = re.compile(r"kürbis|halloween|drachen(fest|steigen|tag|flug)|ballon(f
                      r"erntedank|erntefest|apfel(fest|markt|tag)|kelterfest|kartoffelfest|spargelfest|maibaum", re.I)
 _FASTNACHT = re.compile(r"fastnacht|fasching|fass?enacht|fasnacht|karneval(?! der tiere)|narren|närrisch|rosenmontag|rosensonntag|maskenball|"
                         r"kr[äe]ppel|rathaus(er)?stürmung|dreigestirn", re.I)
+_FASTNACHT_JA = re.compile(r"umzug|zug\b|umzüge|kinder|kids?\b|jugend|famili|straße|gasse|rathaus|treiben|brunnen|markt|winterzauber|"
+                           r"weiberfastnacht in", re.I)
 _WEIHNACHT = re.compile(r"weihnacht|advent|christbaum|christkind|nikolaus|krippe\b|glühwein|winterzauber|eisbahn|holiday on ice", re.I)
 _KUNST = re.compile(r"kunsthandwerk|handwerkermarkt|töpfermarkt|keramikmarkt|stoffmarkt|kreativmarkt|design(er)?markt|künstlermarkt|hobbykünstler|"
                     r"(garten|pflanzen|blumen|stauden|kräuter)(markt|messe|tage|börse|lust|fest)", re.I)
@@ -306,8 +309,8 @@ def einordnen(titel, ort="", art="", standard=""):
         return "wein"
     if _SPIELE.search(titel):
         return "spiele"
-    if _FASTNACHT.search(titel) and (kinder or not _KULTUR.search(titel)):
-        return "fastnacht"
+    if _FASTNACHT.search(titel):  # nur Umzüge, Straßenfastnacht, Kinder und Familie – Vereinsabende und Kreppelkaffees nicht
+        return "fastnacht" if kinder or _FASTNACHT_JA.search(titel) else ""
     if _MUSIK.search(titel) and not _FAHRZEUG.search(titel):
         return "musik"
     if (kinder or not _TROCKEN.search(titel)) and not _WEIHNACHT.search(titel):

@@ -1807,12 +1807,34 @@ def events_speichern(name, liste):
     """Termine einer Quelle abgleichen: neue dazu, bekannte aktualisieren, verschwundene (abgesagte) weg –
     außer sie sind gemerkt oder eingeplant. Was eine andere Quelle schon hat, kommt nicht doppelt."""
     andere = [dict(r) for r in db().execute("SELECT * FROM event WHERE quelle != ?", (name,))]
-    da = {r["schluessel"] for r in db().execute("SELECT schluessel FROM event WHERE quelle = ?", (name,))}
-    gesehen, neu = set(), 0
+    bekannt = [dict(r) for r in db().execute("SELECT * FROM event WHERE quelle = ?", (name,))]
+    da = {e["schluessel"] for e in bekannt}
+
+    def stelle(e):
+        return quellen.worte(e["titel"]), quellen.norm(e["ort"]), quellen.worte(e["adresse"] or "")
+    gesehen, genommen, neu = set(), [], 0
     for t in liste:
         schluessel = "|".join((quellen.worte(t["titel"]), t["datum"], quellen.norm(t["ort"]), quellen.worte(t["adresse"])))
         if schluessel not in da and any(quellen.gleiche(t, a) for a in andere):
             continue
+        if any(t["datum"] == a["datum"] and t["zeit"] == a["zeit"] and quellen.gleiche(t, a) and (
+                not t["adresse"] or not a["adresse"] or t["adresse"] == a["adresse"]) for a in genommen):
+            continue  # derselbe Termin steht zweimal im Kalender, nur anders betitelt
+        genommen.append(t)
+        # Läuft schon: Viele Kalender nennen dann heute als Beginn. Der bekannte Eintrag zieht mit um, samt „Gemerkt“.
+        alt = [e for e in bekannt if e["schluessel"] != schluessel and e["datum"] < t["datum"] <= (e["bis"] or e["datum"])
+               and stelle(e) == stelle(t)]
+        for e in alt:
+            bekannt.remove(e)
+            if schluessel in da:
+                db().execute("UPDATE event SET gemerkt = MAX(gemerkt, ?), aus = MAX(aus, ?) WHERE quelle = ? AND schluessel = ?",
+                             (e["gemerkt"], e["aus"], name, schluessel))
+                if not e["veranstaltung_id"]:
+                    db().execute("DELETE FROM event WHERE id = ?", (e["id"],))
+            else:
+                db().execute("UPDATE event SET schluessel = ? WHERE id = ?", (schluessel, e["id"]))
+                da.add(schluessel)
+            da.discard(e["schluessel"])
         gesehen.add(schluessel)
         neu += schluessel not in da
         db().execute(f"INSERT INTO event (quelle, schluessel, entdeckt, {', '.join(EVENT_FELDER)}) "
