@@ -37,6 +37,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import traceback
 import urllib.request
 from datetime import date, datetime, timedelta
 from html.parser import HTMLParser
@@ -756,7 +757,7 @@ def reihen_fortsetzen():
     """Regelmäßige Veranstaltungen, deren Termin vorbei und bei denen alles erledigt ist:
     abschließen und den nächsten Termin anlegen (läuft täglich mit den Erinnerungen)."""
     neu = 0
-    for v in db().execute(LISTE_SQL.format("", "v.datum, v.id")).fetchall():
+    for v in db().execute(LISTE_SQL.format("", "v.datum, v.id"), ("%",)).fetchall():
         ende = v["bis"] or v["datum"]
         if v["wiederholung"] and ende and ende < heute().isoformat() and v["gesamt"] == v["fertig"]:
             db().execute("UPDATE veranstaltung SET abgeschlossen = ? WHERE id = ?", (heute().isoformat(), v["id"]))
@@ -2038,7 +2039,7 @@ def events_erinnern():
 @app.route("/events")
 def events():
     f = {"zeit": request.args.get("zeit", "4w"), "kat": [k for k in quellen.KATEGORIEN if k in request.args.getlist("kat")],
-         "fahrzeit": request.args.get("fahrzeit", 0, type=int),
+         "fahrzeit": request.args.get("fahrzeit", 0, type=int), "kurz": request.args.get("kurz") == "1",
          "wo": request.args.get("wo") if request.args.get("wo") in WETTER else ""}
     f["zeit"] = f["zeit"] if f["zeit"] in EVENT_ZEITRAUM else "4w"
 
@@ -2047,7 +2048,8 @@ def events():
     def filter_url(**neu):
         """Adresse mit einem geänderten Filter; die anderen bleiben, wie sie sind."""
         g = {**f, **neu}
-        return url_for("events", zeit=g["zeit"], fahrzeit=g["fahrzeit"] or None, wo=g["wo"] or None, kat=g["kat"] or None)
+        return url_for("events", zeit=g["zeit"], fahrzeit=g["fahrzeit"] or None, wo=g["wo"] or None, kat=g["kat"] or None,
+                       kurz=1 if g["kurz"] else None)
 
     von, bis = heute(), None
     if f["zeit"] == "we":
@@ -2058,9 +2060,12 @@ def events():
     alle = events_liste(von, bis, "", f["fahrzeit"])
     if f["wo"]:
         alle = [e for e in alle if quellen.drinnen(e) == f["wo"]]
+    kurze = [e for e in alle if quellen.lohnt_nicht(e) and not e["gemerkt"]]
+    if not f["kurz"]:
+        alle = [e for e in alle if e not in kurze]
     je_art = {k: sum(e["kategorie"] == k for e in alle) for k in quellen.KATEGORIEN}
     if f["kat"]:
-        alle = [e for e in alle if e["kategorie"] in f["kat"]]
+        alle, kurze = ([e for e in liste if e["kategorie"] in f["kat"]] for liste in (alle, kurze))
     tage = {}
     for e in alle:
         if not dauerlaeufer(e):
@@ -2068,7 +2073,7 @@ def events():
     status = events_status()
     return render_template("events.html", f=f, zeitraeume=EVENT_ZEITRAUM, filter_url=filter_url, je_art=je_art,
                            wetter_tage=wetter(), kalender=kalender_adresse(), tage=sorted(tage.items()),
-                           lange=[e for e in alle if dauerlaeufer(e)], anzahl=len(alle),
+                           lange=[e for e in alle if dauerlaeufer(e)], anzahl=len(alle), kurze=len(kurze),
                            gemerkt=[e for e in events_liste(heute()) if e["gemerkt"]],
                            status=status, fehler=[n for n, s in status.items() if s.get("fehler")],
                            zuletzt=max((s["wann"] for s in status.values()), default=""), laeuft=events_laeuft())
@@ -2144,7 +2149,7 @@ def events_wochenuebersicht():
     if heute().weekday() not in (3, 4) or stand_lesen("events_gemeldet") == woche:
         return False
     freitag, sonntag = wochenende()
-    we = [e for e in events_liste(freitag, sonntag) if not dauerlaeufer(e)]
+    we = [e for e in events_liste(freitag, sonntag) if not dauerlaeufer(e) and not quellen.lohnt_nicht(e)]
     teile = []
     for kat, name in quellen.KATEGORIEN.items():
         passend, titel = [], set()
@@ -2159,7 +2164,7 @@ def events_wochenuebersicht():
             teile.append(f"{name}:\n" + "\n".join(zeilen_) + mehr)
     seit = (heute() - timedelta(days=7)).isoformat()
     vormerken = [e for e in events_liste(sonntag + timedelta(days=1), heute() + timedelta(days=70))
-                 if e["datum"] > sonntag.isoformat() and e["entdeckt"] >= seit and e["kategorie"] in VORMERKEN]
+                 if e["datum"] > sonntag.isoformat() and e["entdeckt"] >= seit and e["kategorie"] in VORMERKEN and not quellen.lohnt_nicht(e)]
     if vormerken:
         teile.append("Neu zum Vormerken:\n" + "\n".join(
             f"– {date.fromisoformat(e['datum']):%d.%m.} {e['titel'][:70]}, {e['ort']}" for e in vormerken[:5]))
@@ -2896,7 +2901,8 @@ document.getElementById("datum").addEventListener("change", e => {
   <div class="filter"><span class="klein">Art (mehrere möglich)</span><div class="chips">
     {{ wahl('alle', filter_url(kat=[]), not f.kat) }}
     {% for k, t in event_kategorien.items() %}{% set an = k in f.kat %}{% if an or je_art[k] %}{{ wahl(t ~ ' ' ~ je_art[k], filter_url(kat=(f.kat|reject('equalto', k)|list) if an else f.kat + [k]), an) }}{% endif %}{% endfor %}</div></div>
-  <p class="klein" style="margin:.5rem 0 0">{{ anzahl }} {{ 'Termin' if anzahl == 1 else 'Termine' }}</p>
+  <p class="klein" style="margin:.5rem 0 0">{{ anzahl }} {{ 'Termin' if anzahl == 1 else 'Termine' }}
+    {%- if kurze %} · {{ kurze }} {{ 'mit' if f.kurz else 'ausgeblendet:' }} höchstens 3 Std. bei über 30 Min. Fahrt · <a href="{{ filter_url(kurz=not f.kurz) }}">{{ 'ausblenden' if f.kurz else 'anzeigen' }}</a>{% endif %}</p>
   {% if laeuft %}<p class="klein" style="margin-top:.5rem">Der erste Abruf dauert etwa 15 Minuten, danach geht es schneller. Seite später neu laden.</p>{% endif %}
   {% if fehler %}<p class="dringend">Zuletzt nicht lesbar: {{ fehler|join(', ') }} – die bisherigen Termine bleiben stehen.</p>{% endif %}
 </div>
@@ -3143,6 +3149,23 @@ def erinnern():
     print(f"{gesendet} Erinnerung(en) gesendet.")
 
 
+def taeglich():
+    """Alles, was der Timer um 8 Uhr erledigt. Ein Fehler hält die übrigen Schritte nicht auf und wird per ntfy gemeldet."""
+    fehler = []
+    for name, schritt in (("Folgetermine", reihen_fortsetzen), ("Erinnerungen", erinnern), ("Event-Erinnerungen", events_erinnern),
+                          ("Event-Abruf", lambda: events_holen() if events_faellig() else "nicht fällig"),
+                          ("Wochenübersicht", events_wochenuebersicht)):
+        try:
+            print(f"{name}: {schritt()}")
+        except Exception as f:
+            traceback.print_exc()
+            db().rollback()
+            fehler.append(f"– {name}: {type(f).__name__}: {f}"[:300])
+    if fehler:
+        push("To-Do: Fehler im täglichen Lauf", "\n".join(fehler))
+    return not fehler
+
+
 # Datenbank anlegen bzw. ergänzen – erst hier, wenn alle Konstanten bekannt sind
 with app.app_context():
     einrichten(db())
@@ -3152,12 +3175,7 @@ if __name__ == "__main__":
     befehl = sys.argv[1] if len(sys.argv) > 1 else ""
     if befehl == "erinnern":
         with app.app_context():
-            print(f"{reihen_fortsetzen()} Folgetermin(e) angelegt.")
-            erinnern()
-            print(f"{events_erinnern()} Event-Erinnerung(en) gesendet.")
-            if events_faellig():
-                events_holen()
-            events_wochenuebersicht()
+            sys.exit(0 if taeglich() else 1)
     elif befehl == "events":
         with app.app_context():
             events_holen()

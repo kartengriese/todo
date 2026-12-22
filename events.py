@@ -20,6 +20,7 @@ from urllib.parse import urljoin, urlsplit
 AGENT = "TodoEvents/1.0 (privater Terminkalender; info@kartengriese.de)"
 PAUSE = 0.7           # Sekunden zwischen zwei Anfragen
 MAX_MINUTEN = 60      # Umkreis: Fahrzeit mit dem Auto ab Gernsheim
+KURZ_DAUER, KURZ_FAHRT = 180, 30  # Minuten: so kurze Termine mit weiterer Anfahrt werden ausgeblendet
 MAX_TERMINE = 8       # je Veranstaltung höchstens so viele einzelne Termine
 MAX_ALTER = 5         # Kindertheater „(7+)“ erst ab mehr als diesem Alter weglassen
 
@@ -345,6 +346,8 @@ def termin(titel, datum, bis=None, zeit="", ort="", plz="", adresse="", link="",
     if bis and bis <= datum:
         bis = None
     kategorie = einordnen(titel, f"{adresse} {ort}", art, standard)
+    if kategorie == "fastnacht" and re.match(r"(ab )?(1[89]|2\d)\b", sauber(zeit)) and not re.search(r"umzug|zug\b|kinder", titel, re.I):
+        return None  # Fastnacht am Abend ist praktisch immer eine Sitzung
     minuten = fahrzeit(plz, ort, titel, nur_hessen) if kategorie else None
     if minuten is None or minuten > MAX_MINUTEN:
         return None
@@ -354,6 +357,20 @@ def termin(titel, datum, bis=None, zeit="", ort="", plz="", adresse="", link="",
             "ort": sauber(ort), "plz": plz or "", "adresse": sauber(adresse)[:300], "minuten": minuten,
             "kategorie": kategorie, "link": link if link.startswith(("http://", "https://")) else "",
             "text": sauber(text)[:600]}
+
+
+def dauer(zeit):
+    """Minuten aus '18:00–20:00 Uhr' oder '11–15:30 Uhr'; None, wenn kein Ende dabeisteht."""
+    m = re.match(r"(\d{1,2})(?:[:.](\d\d))?\s*[–-]\s*(\d{1,2})(?:[:.](\d\d))?(?!\d)", zeit or "")
+    if not m:
+        return None
+    von, bis = int(m[1]) * 60 + int(m[2] or 0), int(m[3]) * 60 + int(m[4] or 0)
+    return (bis - von) % 1440 or None  # über Mitternacht zählt weiter
+
+
+def lohnt_nicht(e):
+    """Kurzer Termin mit langer Anfahrt: höchstens 3 Stunden, aber über 30 Minuten Fahrt. Ohne Endzeit bleibt er drin."""
+    return e["minuten"] > KURZ_FAHRT and (dauer(e["zeit"]) or 9999) <= KURZ_DAUER
 
 
 def tag_aus_iso(wert):
