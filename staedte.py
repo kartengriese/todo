@@ -166,6 +166,7 @@ FESTE = {"Groß-Rohrheim": [
     ("Maimarkt", date(2027, 5, 22), date(2027, 5, 23), "https://www.gross-rohrheim.de/freizeit-kultur/veranstaltungen/veranstaltungskalender/langfristige-termine"),
     ("Kirchweih", date(2027, 8, 21), None, "https://www.gross-rohrheim.de/freizeit-kultur/veranstaltungen/kirchweih")],
     "Haßloch": [("Plopsaland Deutschland: Grand Opening zum Saisonstart", date(2027, 3, 20), None, "https://www.plopsa.com/de/plopsaland-deutschland")],
+    "Oppenheim": [("RheinRadeln (autofrei)", date(2027, 5, 23), None, "https://www.rheinradeln.de/")],
     "Darmstadt": [("Internationaler Museumstag (Museen in der ganzen Region)", date(2027, 5, 23), None, "https://www.museumstag.de")],
     "Frankfurt": [("Nacht der Museen Frankfurt und Offenbach", date(2027, 4, 24), None, "https://nacht.museumsufer.de/"),
                   ("Great Christmas Circus", date(2026, 12, 5), date(2027, 1, 3), "https://www.eventim.de/city/frankfurt-6/freizeit-7/zirkus-42/"),

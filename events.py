@@ -730,6 +730,34 @@ def autotreffen(holen, heute):
     return _nur_naechste(liste, 2, heute)
 
 
+def autofrei(holen, heute):
+    """ADFC Frankfurt: autofreie Sonntage rund um Rhein-Main. Je Zeile Datum, Name (fett), Strecke 'B9, Worms - Oppenheim'."""
+    seite = "https://www.adfc-frankfurt.de/termine-events/autofreie-sonntage/"
+    zeilen = [z.td for z in suppe(holen(seite)).select("table tr") if z.td and z.td.find(["strong", "b"])]
+    if not zeilen:
+        raise ValueError("Tabelle nicht gefunden")
+    liste = []
+    for z in zeilen:
+        text, name = text_aus(z), text_aus(z.find(["strong", "b"]))
+        vorn, _, strecke = text.partition(name)
+        m = re.search(r"(\d{1,2})\.\s?(\d{1,2})\.\s?(\d{4})", vorn)
+        if not m or re.search(r"\bnicht\b|abgesagt", vorn, re.I):  # „findet 2027 nicht statt“
+            continue
+        uhr = re.search(r"(\d{1,2}:\d\d) - (?:ca\. )?(\d{1,2}:\d\d)", strecke)
+        strecke = re.sub(r"\s*(ca\. )?\d+ km\b.*", "", strecke).strip(" ,;")
+        # die Strecke berührt mehrere Orte: der nächstgelegene zählt
+        orte = [o.strip() for o in re.split(r"\s-\s|,|/|\bbis\b|\bbei\b", re.sub(r"\b[BLK]\s?\d+\b", ",", strecke))]
+        orte += ["Weilrod"] if "weiltal" in name.casefold() else ["Frankfurt"] if "frankfurt" in text.casefold() else []
+        ort = min((o for o in orte if fahrzeit("", o) is not None), key=lambda o: fahrzeit("", o), default="")
+        if ort:
+            titel = name if "autofrei" in name.casefold() or "bike" in name.casefold() else f"{name} (autofrei)"
+            if "voraussichtlich" in vorn.casefold():
+                titel += " – voraussichtlich"
+            liste.append(termin(titel, date(int(m[3]), int(m[2]), int(m[1])), None, zeit_text(uhr[1], uhr[2]) if uhr else "", ort, "",
+                                strecke, z.a.get("href") or seite if z.a else seite, standard="lauf"))
+    return liste
+
+
 def marktkalender(holen, heute):
     """meine-kunsthandwerker-termine.de / meine-flohmarkt-termine.de: je Art eine Seite fürs PLZ-Gebiet 6, je Tag ein Eintrag."""
     import html
@@ -782,6 +810,7 @@ QUELLEN = {
     "Retro & Gaming": (retro, True),
     "Autotreffen": (autotreffen, True),
     "Marktkalender": (marktkalender, True),
+    "Autofreie Sonntage (ADFC)": (autofrei, True),
 }
 
 
