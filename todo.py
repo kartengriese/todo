@@ -15,6 +15,7 @@ Umgebungsvariablen:
   SECRET_KEY     zufälliger String für die Session-Cookies
   TODO_DB        Pfad zur SQLite-Datei (Standard: todo.db neben dieser Datei)
   BASE_URL       Adresse der App, z. B. https://todo.kartengriese.de (für den Link in der Nachricht)
+  FROSTER_URL    Adresse der Gefriertruhe für /zuhause (Standard: https://froster.kartengriese.de)
   NTFY_THEMA     ntfy-Thema für die Erinnerungen (ohne Thema keine Nachrichten)
   NTFY_SERVER    ntfy-Server (Standard: https://ntfy.sh)
   ANTHROPIC_API_KEY  Claude-API für die Durchsicht neuer Events (ohne = nur Stichwörter, siehe ki.py)
@@ -52,6 +53,7 @@ from markupsafe import Markup, escape
 import events as quellen
 import ki
 import staedte
+import zuhause as haus
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "bitte-aendern")
@@ -790,7 +792,7 @@ def wiederholung_text(schluessel):
 def immer_dabei():
     return {"version": VERSION, "wiederholungen": WIEDERHOLUNGEN, "reisetage": reisetage,
             "dauer": DAUER, "wetter": WETTER, "parken": PARKEN, "kategorien": KATEGORIEN, "pause_monate": PAUSE_MONATE,
-            "event_kategorien": quellen.KATEGORIEN}
+            "event_kategorien": quellen.KATEGORIEN, "zuhause_im_menue": ZUHAUSE_IM_MENUE}
 
 
 # ---------------------------------------------------------------- Login
@@ -2329,25 +2331,44 @@ def display_schluessel_ok():
     return bool(soll) and hmac.compare_digest(ist.encode(), soll.encode())
 
 
+def tagesstand():
+    """(heute laufende Veranstaltungen, fällige Termine, die nächsten vier danach) – für Display und „Zuhause“."""
+    tag = heute().isoformat()
+    offen = db().execute(LISTE_SQL.format("", "v.datum IS NULL, v.datum, v.id"), ("",)).fetchall()
+    # heute: Veranstaltungen mit Termin heute oder die gerade laufen (von–bis)
+    laufend = [v for v in offen if v["datum"] and (v["datum"] == tag or (v["datum"] <= tag <= (v["bis"] or "")))]
+    naechste = als_naechstes(offen, 50)
+    faellig = [e for e in naechste if e["termin"] <= tag]
+    return laufend, faellig, [e for e in naechste if e["termin"] > tag][:4]
+
+
+# ---------------------------------------------------------------- Zuhause (gesammelte Seite, siehe zuhause.py)
+
+ZUHAUSE_IM_MENUE = False  # Grundgerüst: erst nur unter /zuhause; auf True setzen, wenn es losgeht
+
+
+@app.route("/zuhause")
+def zuhause():
+    laufend, faellig, danach = tagesstand()
+    tag = heute().isoformat()
+    sendungen = db().execute("SELECT id, shop, status FROM sendung WHERE angekommen IS NULL ORDER BY datum DESC, id DESC").fetchall()
+    return render_template("zuhause.html", tag=tag, wetter_heute=wetter().get(tag), laufend=laufend, faellig=faellig,
+                           danach=danach, sendungen=sendungen, froster=haus.froster(tag))
+
+
 @app.route("/display.json")
 def display_json():
     if not display_schluessel_ok():
         return {"fehler": "kein Zugriff"}, 403
     from werkzeug.datastructures import MultiDict
-    tag = heute().isoformat()
-    offen = db().execute(LISTE_SQL.format("", "v.datum IS NULL, v.datum, v.id"), ("",)).fetchall()
-    # heute: Veranstaltungen mit Termin heute oder die gerade laufen (von–bis)
-    heute_liste = [v["titel"] for v in offen if v["datum"] and (v["datum"] == tag or (v["datum"] <= tag <= (v["bis"] or "")))]
-    naechste = als_naechstes(offen, 50)
-    faellig = [e for e in naechste if e["termin"] <= tag]
-    danach = [e for e in naechste if e["termin"] > tag][:4]
+    laufend, faellig, danach = tagesstand()
     sendungen = db().execute("SELECT shop, status FROM sendung WHERE angekommen IS NULL ORDER BY datum DESC, id DESC LIMIT 6").fetchall()
     tipps, _ = vorschlaege(db().execute(AUSFLUG_SQL).fetchall(), ausflug_filter(MultiDict()), 0)
     t = tipps[0] if tipps else None
     eintrag = lambda e: {"titel": e["v"]["titel"], "wann": abstand(e["termin"]), "art": e["art"], "offen": e["offen"],
                          "dringend": bool(e["dringend"]), "schritte": e["schritte"][:4]}
     return {
-        "heute": heute_liste,
+        "heute": [v["titel"] for v in laufend],
         "faellig": [eintrag(e) for e in faellig],
         "naechstes": [eintrag(e) for e in danach],
         "sendungen": [{"shop": r["shop"], "status": r["status"] or ""} for r in sendungen],
@@ -2434,7 +2455,7 @@ button.mini{width:auto;margin:0;padding:.2rem .7rem;font-size:.85rem;display:inl
 </style>
 </head><body>
 {% block header %}<header><strong>To-Do</strong>
-<a href="{{ url_for('index') }}">Übersicht</a><a href="{{ url_for('sendungen') }}">Sendungen</a><a href="{{ url_for('ausfluege') }}">Ausflüge</a><a href="{{ url_for('events') }}">Events</a><a href="{{ url_for('pi_projekte') }}">Pi</a><a href="{{ url_for('vorlagen') }}">Vorlagen</a></header>{% endblock %}
+{% if zuhause_im_menue %}<a href="{{ url_for('zuhause') }}">Zuhause</a>{% endif %}<a href="{{ url_for('index') }}">Übersicht</a><a href="{{ url_for('sendungen') }}">Sendungen</a><a href="{{ url_for('ausfluege') }}">Ausflüge</a><a href="{{ url_for('events') }}">Events</a><a href="{{ url_for('pi_projekte') }}">Pi</a><a href="{{ url_for('vorlagen') }}">Vorlagen</a></header>{% endblock %}
 <main>{% block inhalt %}{% endblock %}
 <p class="version">{{ version }}</p></main>
 <script>
@@ -2539,6 +2560,67 @@ document.getElementById("neu-von").addEventListener("change", e => {
   </ul>
 </details>
 {% endif %}
+{% endblock %}""",
+
+"zuhause.html": """{% extends "base.html" %}
+{% block titel %}Zuhause{% endblock %}
+{% block inhalt %}
+<h1>{{ tag|tag }}{% if wetter_heute %} · {{ wetter_heute }}{% endif %}</h1>
+
+<div class="karte">
+  <div class="kopf"><h2>To-Do</h2><a href="{{ url_for('index') }}">Alle ›</a></div>
+  {% if laufend or faellig or danach %}
+  <ul class="liste">
+  {% for v in laufend %}
+    <li><a class="text" href="{{ url_for('veranstaltung', vid=v.id) }}">{{ v.titel }}<span class="klein">heute</span></a></li>
+  {% endfor %}
+  {% for n in faellig + danach if n.v.id not in laufend|map(attribute='id')|list %}
+    <li><a class="text" href="{{ url_for('veranstaltung', vid=n.v.id) }}">{{ n.v.titel }}
+      <span class="klein"><span class="{{ 'dringend' if n.dringend }}">{{ n.art }} {{ n.termin|abstand }}</span> · {{ n.offen }} offen</span></a>
+      <span class="meta">{{ n.termin|tag }}</span></li>
+  {% endfor %}
+  </ul>
+  {% else %}<p class="leer">Nichts offen.</p>{% endif %}
+</div>
+
+{% if sendungen %}
+<div class="karte">
+  <div class="kopf"><h2>Pakete</h2><a href="{{ url_for('sendungen') }}">Alle ›</a></div>
+  <ul class="liste">
+  {% for s in sendungen[:4] %}
+    <li><a class="text" href="{{ url_for('sendung', sid=s.id) }}">{{ s.shop }}</a><span class="meta">{{ s.status or 'unterwegs' }}</span></li>
+  {% endfor %}
+  </ul>
+  {% if sendungen|length > 4 %}<p class="klein">und {{ sendungen|length - 4 }} weitere</p>{% endif %}
+</div>
+{% endif %}
+
+<div class="karte">
+  <div class="kopf"><h2>Essen und Truhe</h2><a href="{{ froster.url }}">Froster ›</a></div>
+  {% set f = froster.daten %}
+  {% if f %}
+  {% if not froster.aktuell %}<p class="klein dringend">Froster antwortet gerade nicht – letzter bekannter Stand.</p>{% endif %}
+  {% if f.essen %}
+  <ul class="liste">
+  {% for e in f.essen[:3] %}
+    <li><a class="text" href="{{ froster.url }}/kochen">{{ e.titel }}{% if e.beilage %}<span class="klein">{{ e.beilage }}</span>{% endif %}</a>
+      <span class="meta">{{ 'heute' if e.datum == tag else e.datum|tag }}</span></li>
+  {% endfor %}
+  </ul>
+  {% else %}<p class="leer">Kein Essen geplant. <a href="{{ froster.url }}/woche" style="color:var(--akzent)">Woche planen ›</a></p>{% endif %}
+  <div class="chips">
+    <a class="chip" style="text-decoration:none" href="{{ froster.url }}/einkauf">Einkauf: {{ f.einkauf_offen }} offen</a>
+    <span class="chip">{{ f.anzahl }} in der Truhe</span>
+    {% if f.alt %}<span class="chip schlecht">{{ f.alt }} bald aufbrauchen</span>{% endif %}
+  </div>
+  {% if f.nachkaufen %}<p class="klein">Nachkaufen: {{ f.nachkaufen|join(', ') }}</p>{% endif %}
+  {% else %}<p class="leer">Froster ist gerade nicht erreichbar.</p>{% endif %}
+</div>
+
+<div class="karte">
+  <h2>Haus</h2>
+  <p class="leer">Noch nichts angebunden. Hier kommen Licht, Heizung und Pool hin.</p>
+</div>
 {% endblock %}""",
 
 "veranstaltung.html": """{% extends "base.html" %}
