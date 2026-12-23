@@ -35,6 +35,7 @@ import random
 import re
 import secrets
 import sqlite3
+import ssl
 import subprocess
 import sys
 import time
@@ -49,6 +50,7 @@ from flask import Flask, abort, g, redirect, render_template, request, session, 
 from jinja2 import DictLoader
 from markupsafe import Markup, escape
 
+import anmeldeschutz as schutz
 import events as quellen
 import ki
 import staedte
@@ -59,6 +61,7 @@ app.permanent_session_lifetime = timedelta(days=365)
 # Cookie nur über HTTPS und nicht bei Anfragen von fremden Seiten mitschicken
 app.config.update(SESSION_COOKIE_SAMESITE="Lax",
                   SESSION_COOKIE_SECURE=os.environ.get("BASE_URL", "").startswith("https://"))
+schutz.einrichten(app)
 
 PASSWORT = os.environ.get("TODO_PASSWORT", "todo")
 BASE_URL = os.environ.get("BASE_URL", "").rstrip("/")
@@ -817,15 +820,15 @@ def robots():
 def login():
     fehler = False
     if request.method == "POST":
+        if schutz.gesperrt():
+            return render_template("login.html", fehler=schutz.MELDUNG), 429
         if hmac.compare_digest(request.form.get("passwort", "").encode(), PASSWORT.encode()):
+            schutz.erfolg()
             session.permanent = True
             session["ok"] = True
-            ziel = request.args.get("next") or "/"
-            if not ziel.startswith("/") or ziel.startswith("//"):
-                ziel = "/"
-            return redirect(ziel)
-        time.sleep(1)  # bremst Durchprobieren
-        fehler = True
+            return redirect(schutz.sicheres_ziel(request.args.get("next")))
+        schutz.fehlversuch()
+        fehler = "Falsches Passwort."
     return render_template("login.html", fehler=fehler)
 
 
@@ -1436,7 +1439,7 @@ def mails_abrufen(zeitlimit=None):
         raise RuntimeError("MAIL_USER/MAIL_PASSWORT fehlen")
     neu = 0
     try:
-        with imaplib.IMAP4_SSL(MAIL_SERVER, 993, timeout=30) as imap:
+        with imaplib.IMAP4_SSL(MAIL_SERVER, 993, timeout=30, ssl_context=ssl.create_default_context()) as imap:
             imap.login(MAIL_USER, MAIL_PASSWORT)
             # Sendungen aus Mails vor MAIL_AB (z. B. vom ersten Abruf mit altem Zeitraum) weg
             db().execute("DELETE FROM sendung WHERE message_id IS NOT NULL AND datum < ?", (MAIL_AB.isoformat(),))
@@ -2463,7 +2466,7 @@ document.addEventListener("submit", async e => {
 <form class="karte" method="post" style="margin-top:20vh">
   <h2>To-Do</h2>
   <input name="passwort" type="password" placeholder="Passwort" autofocus>
-  {% if fehler %}<p style="color:var(--warn)">Falsches Passwort.</p>{% endif %}
+  {% if fehler %}<p style="color:var(--warn)">{{ fehler }}</p>{% endif %}
   <button>Anmelden</button>
 </form>
 {% endblock %}""",
