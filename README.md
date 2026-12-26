@@ -30,6 +30,25 @@ Danach aktualisiert sich der Server alle 5 Minuten selbst von `main`.
 - Sendungen: Postfach einrichten/ändern mit `bash /opt/todo/deploy/install.sh --mail` (Standard-Server `imap.goneo.de`, anderer per `MAIL_SERVER` in `/etc/todo.env`); Log: `journalctl -u todo-mails`
 - Log: `journalctl -u todo`, Updates: `journalctl -u todo-update`, Erinnerungen: `journalctl -u todo-erinnern`
 
+## Dokumentenarchiv (`/dokumente`)
+
+[Paperless-ngx](https://docs.paperless-ngx.com/) läuft per Docker neben der App unter `/dokumente`: Scans hochladen, Texterkennung (deutsch/englisch), Suche, Absender und Schlagworte. Eigenes Konto mit 2FA, unabhängig vom Passwort der To-Do-App.
+
+```
+bash /opt/todo/deploy/dokumente.sh                 # einrichten oder reparieren
+bash /opt/todo/deploy/dokumente.sh --backup-ziel   # Backup-Ziel außerhalb des Servers (S3, z. B. Cloudflare R2)
+bash /opt/todo/deploy/dokumente.sh --test          # prüfen, ob sich das Backup zurückholen lässt
+bash /opt/todo/deploy/dokumente.sh --update        # neue Version holen (Backup läuft vorher)
+```
+
+- Dateien und Datenbank: `/opt/dokumente` (unverschlüsselt, wie bei Paperless üblich)
+- Backup: jede Nacht 3:30 Uhr, verschlüsselt mit restic, Ziel und Passwort in `/etc/dokumente-backup.env`; Log: `journalctl -u dokumente-backup`
+- Zurückholen auf einem neuen Server: restic installieren, `/etc/dokumente-backup.env` mit den alten Werten anlegen, dann `set -a; . /etc/dokumente-backup.env; set +a; restic restore latest --target /`, danach `dokumente.sh` ausführen
+
+## Adresse ändern
+
+DNS-Eintrag (A) für den neuen Namen anlegen, dann `bash /opt/todo/deploy/umzug.sh neu.kartengriese.de`. Zieht App und Dokumentenarchiv um, die alte Adresse leitet weiter. Klappt etwas nicht, bleibt alles auf der alten Adresse.
+
 ## Lokal
 
 ```
